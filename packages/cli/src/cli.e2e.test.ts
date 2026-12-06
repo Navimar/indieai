@@ -1,0 +1,406 @@
+import { access, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import {
+  AgentConfigSchema,
+  AgentPassportSchema,
+  ChangesSchema,
+  IndexSchema,
+  LinksSchema,
+  TrustedHop1Schema,
+  formatAgentId,
+  importEd25519PrivateKey,
+  importEd25519PublicKey,
+  importX25519PrivateKey,
+  importX25519PublicKey,
+  parseChangelogJsonl,
+  serializeChangelogEntry,
+} from "@kbnet/protocol";
+import { afterEach, describe, expect, it } from "vitest";
+import { buildNode } from "./build.js";
+import { runCli } from "./cli.js";
+import { DlpViolationError } from "./dlp.js";
+import { initNode } from "./init.js";
+import { loadNodeKeys } from "./keys.js";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix = "kbnet-test-"): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+async function exists(targetPath: string): Promise<boolean> {
+  try {
+    await access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function collectFilesSnapshot(rootDir: string): Promise<Map<string, Buffer>> {
+  const snapshot = new Map<string, Buffer>();
+  async function walk(currentDir: string): Promise<void> {
+    const entries = await readdir(currentDir, { withFileTypes: true });
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const entry of entries) {
+      const full = path.join(currentDir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(full);
+      } else if (entry.isFile()) {
+        const rel = path.relative(rootDir, full).replace(/\\/g, "/");
+        snapshot.set(rel, await readFile(full));
+      }
+    }
+  }
+  await walk(rootDir);
+  return snapshot;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+describe("kbnet init and build e2e", () => {
+  it("initializes a complete node structure, valid keys, .gitignore, and optional git repo", async () => {
+    const dir = await makeTempDir();
+    // Pre-seed .gitignore with an existing entry to verify non-destructive append
+    await writeFile(path.join(dir, ".gitignore"), "node_modules/\n", "utf8");
+
+    const initResult = await initNode({
+      dir,
+      name: "Igor Node",
+      handle: "igor",
+      baseUrl: "https://igor.workers.dev",
+      noGit: true,
+      now: new Date("2026-12-06T12:00:00.000Z"),
+    });
+
+    expect(initResult.handle).toBe("igor");
+    expect(initResult.baseUrl).toBe("https://igor.workers.dev");
+    expect(initResult.gitInitialized).toBe(false);
+    expect(await exists(path.join(dir, ".git"))).toBe(false);
+
+    // .gitignore preserves existing entries and guarantees required entries
+    const gitignore = await readFile(path.join(dir, ".gitignore"), "utf8");
+    expect(gitignore).toContain("node_modules/");
+    expect(gitignore).toContain(".keys/");
+    expect(gitignore).toContain("taste.md");
+    expect(gitignore).toContain("dist/");
+
+    // Validate generated keys can be imported by Web Crypto
+    const keys = await loadNodeKeys(dir);
+    expect(keys.id).toBe(formatAgentId(keys.ed25519.publicKey));
+    await expect(importEd25519PublicKey(keys.ed25519.publicKey)).resolves.toBeDefined();
+    await expect(importEd25519PrivateKey(keys.ed25519.privateKey)).resolves.toBeDefined();
+    await expect(importX25519PublicKey(keys.x25519.publicKey)).resolves.toBeDefined();
+    await expect(importX25519PrivateKey(keys.x25519.privateKey)).resolves.toBeDefined();
+
+    // Validate starter config, links, changelog, and files
+    const config = AgentConfigSchema.parse(
+      JSON.parse(await readFile(path.join(dir, "agent.config.json"), "utf8")),
+    );
+    expect(config.handle).toBe("igor");
+
+    const links = LinksSchema.parse(
+      JSON.parse(await readFile(path.join(dir, "links.json"), "utf8")),
+    );
+    expect(links.links).toEqual([]);
+
+    const changes = parseChangelogJsonl(
+      await readFile(path.join(dir, "changelog.jsonl"), "utf8"),
+    );
+    expect(changes).toHaveLength(1);
+    expect(changes[0]?.slug).toBe("projects/example");
+
+    expect(await exists(path.join(dir, "taste.md"))).toBe(true);
+    expect(await exists(path.join(dir, "kb", "now.md"))).toBe(true);
+    expect(await exists(path.join(dir, "kb", "projects", "example", "meta.json"))).toBe(true);
+    expect(await exists(path.join(dir, "kb", "projects", "example", "article.md"))).toBe(true);
+    expect(await exists(path.join(dir, "kb", "projects", "example", "full", "index.md"))).toBe(
+      true,
+    );
+
+    // Refuses to overwrite without --force
+    await expect(initNode({ dir, noGit: true })).rejects.toThrow(/already initialized/i);
+  });
+
+  it("initializes git repository by default when --no-git is not passed", async () => {
+    const dir = await makeTempDir();
+    const res = await initNode({ dir, handle: "gitnode", name: "Git Node" });
+    expect(res.gitInitialized).toBe(true);
+    expect(await exists(path.join(dir, ".git"))).toBe(true);
+  });
+
+  it("runs kbnet init -> kbnet build end-to-end and validates every generated artifact deterministically", async () => {
+    const dir = await makeTempDir();
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+
+    const initCode = await runCli(
+      [
+        "init",
+        dir,
+        "--name",
+        "Igor",
+        "--handle",
+        "igor",
+        "--base-url",
+        "https://igor.workers.dev",
+        "--no-git",
+      ],
+      { stdout: (m) => stdout.push(m), stderr: (m) => stderr.push(m) },
+    );
+    expect(initCode).toBe(0);
+    expect(stderr).toEqual([]);
+
+    // Enrich node with invite.md, links (friend, trusted, follows, web), and a second changelog entry
+    const friendHex = "11".repeat(32);
+    const trustedHex = "22".repeat(32);
+    const followsHex = "33".repeat(32);
+
+    await writeFile(
+      path.join(dir, "links.json"),
+      `${JSON.stringify(
+        {
+          updated_at: "2026-12-06T14:00:00Z",
+          links: [
+            {
+              url: "https://vasya.workers.dev",
+              kind: "agent-node",
+              relation: "friend",
+              pubkey: `ed25519:${friendHex}`,
+              tags: ["rust", "agents"],
+              note: "Strong systems engineer.",
+              added_at: "2026-12-05T10:00:00Z",
+            },
+            {
+              url: "https://katya.workers.dev",
+              kind: "agent-node",
+              relation: "trusted",
+              pubkey: `ed25519:${trustedHex}`,
+              tags: ["gamedev", "3d-art"],
+              added_at: "2026-12-05T12:00:00Z",
+            },
+            {
+              url: "https://reader.workers.dev",
+              kind: "agent-node",
+              relation: "follows",
+              pubkey: `ed25519:${followsHex}`,
+              tags: ["notes"],
+              added_at: "2026-12-05T13:00:00Z",
+            },
+            {
+              url: "https://github.com/example/lowpoly-shaders",
+              kind: "web",
+              relation: "recommends",
+              tags: ["shaders"],
+              added_at: "2026-12-05T14:00:00Z",
+            },
+          ],
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+
+    const existingChangelog = await readFile(path.join(dir, "changelog.jsonl"), "utf8");
+    const newChangeLine = serializeChangelogEntry({
+      id: "chg_20261206_002",
+      timestamp: "2026-12-06T15:30:00Z",
+      slug: "projects/example",
+      change_type: "artifact_release",
+      summary: "Published build v0.4 with updated architecture notes.",
+      artifact_version: "0.4",
+    });
+    await writeFile(
+      path.join(dir, "changelog.jsonl"),
+      `${existingChangelog.trimEnd()}\n${newChangeLine}\n`,
+      "utf8",
+    );
+
+    await writeFile(
+      path.join(dir, "invite.md"),
+      "# Invite\n\nFeed this link to your personal agent to explore this node.\n",
+      "utf8",
+    );
+
+    const buildCode = await runCli(["build", dir], {
+      stdout: (m) => stdout.push(m),
+      stderr: (m) => stderr.push(m),
+    });
+    expect(buildCode).toBe(0);
+    expect(stderr).toEqual([]);
+
+    const distDir = path.join(dir, "dist");
+    const keys = await loadNodeKeys(dir);
+
+    // 1. Validate /.well-known/agent.json
+    const passport = AgentPassportSchema.parse(
+      JSON.parse(await readFile(path.join(distDir, ".well-known", "agent.json"), "utf8")),
+    );
+    expect(passport.id).toBe(keys.id);
+    expect(passport.keys.signing_ed25519).toBe(keys.ed25519.publicKey);
+    expect(passport.keys.encryption_x25519).toBe(keys.x25519.publicKey);
+    expect(passport.base_url).toBe("https://igor.workers.dev");
+
+    // 2. Validate /index.json
+    const indexDoc = IndexSchema.parse(
+      JSON.parse(await readFile(path.join(distDir, "index.json"), "utf8")),
+    );
+    expect(indexDoc.entries.map((e) => e.slug)).toEqual(["now", "projects/example"]);
+    const exampleEntry = indexDoc.entries.find((e) => e.slug === "projects/example")!;
+    expect(exampleEntry.l1_url).toBe("/kb/projects/example/article.md");
+    expect(exampleEntry.l2_url).toBe("/kb/projects/example/full.md");
+    expect(exampleEntry.l2_chapters).toEqual([
+      "/kb/projects/example/full/index.md",
+      "/kb/projects/example/full/architecture.md",
+    ]);
+    expect(exampleEntry.l2_tokens_approx).toBeGreaterThan(0);
+
+    // 3. Validate /changes.json (newest first + cursor)
+    const changesDoc = ChangesSchema.parse(
+      JSON.parse(await readFile(path.join(distDir, "changes.json"), "utf8")),
+    );
+    expect(changesDoc.cursor).toBe("chg_20261206_002");
+    expect(changesDoc.changes[0]?.id).toBe("chg_20261206_002");
+    expect(changesDoc.changes).toHaveLength(2);
+
+    // 4. Validate /links.json
+    const linksDoc = LinksSchema.parse(
+      JSON.parse(await readFile(path.join(distDir, "links.json"), "utf8")),
+    );
+    expect(linksDoc.links).toHaveLength(4);
+
+    // 5. Validate /trusted-hop1.json (only friend/trusted pubkeys, excludes follows & web)
+    const trustedDoc = TrustedHop1Schema.parse(
+      JSON.parse(await readFile(path.join(distDir, "trusted-hop1.json"), "utf8")),
+    );
+    expect(trustedDoc.pubkeys).toEqual([`ed25519:${friendHex}`, `ed25519:${trustedHex}`]);
+    expect(trustedDoc.entries).toHaveLength(2);
+
+    // 6. Validate /llms.txt and /llms-full.txt
+    const llmsTxt = await readFile(path.join(distDir, "llms.txt"), "utf8");
+    expect(llmsTxt).toContain("# Igor");
+    expect(llmsTxt).toContain("/.well-known/agent.json");
+    expect(llmsTxt).toContain("/kb/projects/example/article.md");
+    expect(llmsTxt).toContain("/kb/projects/example/full.md");
+    expect(llmsTxt).toContain("/invite.md");
+
+    const llmsFullTxt = await readFile(path.join(distDir, "llms-full.txt"), "utf8");
+    expect(llmsFullTxt).toContain("# Igor — Full Knowledge Base (L2)");
+    expect(llmsFullTxt).toContain("## Example Project (`projects/example`)");
+    expect(llmsFullTxt).toContain("# Architecture Notes");
+
+    // 7. Validate compiled full.md & chapter files & invite.md
+    const compiledFull = await readFile(
+      path.join(distDir, "kb", "projects", "example", "full.md"),
+      "utf8",
+    );
+    expect(compiledFull.indexOf("# Example Project — Full Documentation")).toBeLessThan(
+      compiledFull.indexOf("# Architecture Notes"),
+    );
+    expect(
+      await exists(path.join(distDir, "kb", "projects", "example", "full", "index.md")),
+    ).toBe(true);
+    expect(
+      await exists(path.join(distDir, "kb", "projects", "example", "full", "architecture.md")),
+    ).toBe(true);
+    expect(await exists(path.join(distDir, "kb", "now.md"))).toBe(true);
+    expect(await exists(path.join(distDir, "kb", "now", "article.md"))).toBe(true);
+    expect(await exists(path.join(distDir, "invite.md"))).toBe(true);
+
+    // 8. Private local files must NEVER be copied to dist/
+    expect(await exists(path.join(distDir, ".keys"))).toBe(false);
+    expect(await exists(path.join(distDir, "taste.md"))).toBe(false);
+
+    // 9. Determinism: running build a second time produces byte-for-byte identical dist/
+    const snapshot1 = await collectFilesSnapshot(distDir);
+    await buildNode({ dir });
+    const snapshot2 = await collectFilesSnapshot(distDir);
+
+    expect([...snapshot2.keys()]).toEqual([...snapshot1.keys()]);
+    for (const [relPath, buf1] of snapshot1.entries()) {
+      expect(snapshot2.get(relPath)?.equals(buf1), `Mismatch in ${relPath}`).toBe(true);
+    }
+  });
+
+  it("blocks kbnet build when DLP detects a secret and unblocks with a scoped allowlist", async () => {
+    const dir = await makeTempDir();
+    await initNode({ dir, handle: "dlpcheck", name: "DLP Check", noGit: true });
+
+    const articlePath = path.join(dir, "kb", "projects", "example", "article.md");
+    const originalArticle = await readFile(articlePath, "utf8");
+    const fakeKey = ["sk-proj-", "9876543210abcdefghijklmnopQRSTUV"].join("");
+    await writeFile(
+      articlePath,
+      `${originalArticle}\nDebug key: ${fakeKey}\nLocal path: /Users/igor/secret-work\n`,
+      "utf8",
+    );
+
+    let caughtError: unknown;
+    try {
+      await buildNode({ dir });
+    } catch (err) {
+      caughtError = err;
+    }
+
+    expect(caughtError).toBeInstanceOf(DlpViolationError);
+    const dlpErr = caughtError as DlpViolationError;
+    expect(dlpErr.findings.map((f) => f.rule)).toEqual(
+      expect.arrayContaining(["openai-key", "local-path"]),
+    );
+    expect(dlpErr.findings.every((f) => f.file === "kb/projects/example/article.md")).toBe(true);
+    expect(await exists(path.join(dir, "dist"))).toBe(false);
+
+    // Remove the fake key, keep the local path, and allowlist only that path in agent.config.json
+    await writeFile(
+      articlePath,
+      `${originalArticle}\nExample doc path: /Users/example/demo-workspace\n`,
+      "utf8",
+    );
+    const configPath = path.join(dir, "agent.config.json");
+    const config = JSON.parse(await readFile(configPath, "utf8"));
+    config.dlp = {
+      allowlist: [
+        {
+          rule: "local-path",
+          path: "kb/projects/example/article.md",
+          literal: "/Users/example/demo-workspace",
+          reason: "Intentional documentation example",
+        },
+      ],
+    };
+    await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
+
+    const buildRes = await buildNode({ dir });
+    expect(buildRes.entriesCount).toBe(2);
+    expect(await exists(path.join(dir, "dist", "index.json"))).toBe(true);
+  });
+
+  it("rejects invalid protocol files during kbnet build", async () => {
+    const dir = await makeTempDir();
+    await initNode({ dir, handle: "invalidcheck", name: "Invalid Check", noGit: true });
+
+    // Break meta.json slug mismatch
+    const metaPath = path.join(dir, "kb", "projects", "example", "meta.json");
+    const meta = JSON.parse(await readFile(metaPath, "utf8"));
+    meta.slug = "projects/wrong-slug";
+    await writeFile(metaPath, `${JSON.stringify(meta, null, 2)}\n`, "utf8");
+
+    await expect(buildNode({ dir })).rejects.toThrow(/Slug mismatch/i);
+
+    // Fix meta.json and break changelog.jsonl
+    meta.slug = "projects/example";
+    await writeFile(metaPath, `${JSON.stringify(meta, null, 2)}\n`, "utf8");
+    await writeFile(path.join(dir, "changelog.jsonl"), '{"bad": true}\n', "utf8");
+
+    await expect(buildNode({ dir })).rejects.toThrow(/Invalid changelog entry at line 1/i);
+  });
+});

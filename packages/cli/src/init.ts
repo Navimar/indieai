@@ -1,0 +1,334 @@
+import { execFile } from "node:child_process";
+import { access, mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { promisify } from "node:util";
+import {
+  AgentConfigSchema,
+  HandleSchema,
+  HttpUrlSchema,
+  KbMetaSchema,
+  LinksSchema,
+  PROTOCOL_VERSION,
+  serializeChangelogEntry,
+} from "@kbnet/protocol";
+import { ED25519_KEY_FILE, KEYS_DIR_NAME, generateAndSaveNodeKeys } from "./keys.js";
+
+const execFileAsync = promisify(execFile);
+
+export const REQUIRED_GITIGNORE_ENTRIES = [
+  ".keys/",
+  "taste.md",
+  "dist/",
+  ".kbnet/",
+  "digest.md",
+] as const;
+
+export interface InitNodeOptions {
+  dir: string;
+  name?: string;
+  handle?: string;
+  baseUrl?: string;
+  noGit?: boolean;
+  force?: boolean;
+  now?: Date;
+}
+
+export interface InitNodeResult {
+  dir: string;
+  id: string;
+  handle: string;
+  baseUrl: string;
+  gitInitialized: boolean;
+  createdFiles: string[];
+}
+
+async function pathExists(targetPath: string): Promise<boolean> {
+  try {
+    await access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function deriveDefaultHandle(dir: string): string {
+  const base = path.basename(path.resolve(dir)).toLowerCase();
+  const sanitized = base
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^[^a-z0-9]+/, "")
+    .replace(/-+$/, "")
+    .slice(0, 64);
+
+  if (sanitized.length > 0 && HandleSchema.safeParse(sanitized).success) {
+    return sanitized;
+  }
+  return "me";
+}
+
+function formatDateCompact(date: Date): string {
+  const y = date.getUTCFullYear();
+  const m = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(date.getUTCDate()).padStart(2, "0");
+  return `${y}${m}${d}`;
+}
+
+export async function ensureGitignoreEntries(
+  nodeDir: string,
+  requiredEntries: readonly string[] = REQUIRED_GITIGNORE_ENTRIES,
+): Promise<boolean> {
+  const gitignorePath = path.join(nodeDir, ".gitignore");
+  const existed = await pathExists(gitignorePath);
+  const existingContent = existed ? await readFile(gitignorePath, "utf8") : "";
+  const existingLines = new Set(
+    existingContent
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !line.startsWith("#")),
+  );
+
+  const missing: string[] = [];
+  for (const entry of requiredEntries) {
+    const bare = entry.replace(/\/$/, "");
+    if (!existingLines.has(entry) && !existingLines.has(bare)) {
+      missing.push(entry);
+    }
+  }
+
+  if (missing.length === 0 && existed) {
+    return false;
+  }
+
+  const trimmed = existingContent.replace(/\s+$/, "");
+  const header = existed ? "" : "# kbnet local-only files (never commit)\n";
+  const prefix = trimmed.length > 0 ? `${trimmed}\n` : header;
+  const nextContent = `${prefix}${missing.join("\n")}\n`;
+  await writeFile(gitignorePath, nextContent, "utf8");
+  return true;
+}
+
+function buildTasteTemplate(): string {
+  return `# Personal Interests & Inbound Filter (local-only, never published)
+
+## Current Focus (High Priority)
+- Practical engineering write-ups, playable builds, and reproducible benchmarks
+- Local-first tools, CLI workflows, and agent harnesses
+
+## Background Interest
+- Small indie projects, postmortems, and useful open-source utilities
+
+## Hard Filter (Exclude from Digest)
+- Speculative hype or commentary without code, builds, or verifiable artifacts
+- Generic news summaries with no original work
+`;
+}
+
+function buildNowTemplate(name: string, dateIso: string): string {
+  return `# Now
+
+Current focus and active work for ${name} (initialized ${dateIso.slice(0, 10)}).
+
+## Active Focus
+- Setting up this personal agent knowledge base node
+- Publishing project notes and verifiable artifacts
+
+## Looking For
+- Thoughtful feedback from peers in the trust graph
+`;
+}
+
+function buildExampleArticle(): string {
+  return `# Example Project
+
+This is a starter L1 overview page created by \`kbnet init\`. Replace it with your own project, game, app, or engineering write-up.
+
+## Problem & Goals
+Describe what you are building, why it matters, and what currently works.
+
+## Key Decisions
+- Keep L0 (\`meta.json\`) short and factual with links to real artifacts.
+- Use L1 (\`article.md\`) for the main narrative, trade-offs, and key lessons.
+- Put deep technical details, configs, and benchmarks into \`full/\` (L2).
+
+## Full Documentation (L2)
+- [Overview](./full/index.md)
+- [Architecture](./full/architecture.md)
+`;
+}
+
+function buildExampleFullIndex(): string {
+  return `# Example Project — Full Documentation
+
+This directory holds the L2 deep-dive documentation for the project. \`kbnet build\` copies each chapter individually and compiles them into a single \`full.md\`.
+
+## Chapters
+1. \`index.md\` — Overview and reading map
+2. \`architecture.md\` — System design, data flow, and trade-offs
+`;
+}
+
+function buildExampleFullArchitecture(): string {
+  return `# Architecture Notes
+
+Document concrete system architecture, benchmarks, dead ends, and configuration patterns here.
+
+## Principles
+- Local-first git repository as the single source of truth.
+- Deterministic static build with zero LLM tokens at build time.
+- Strict separation between public knowledge base files and local private files (\`.keys/\`, \`taste.md\`).
+`;
+}
+
+export async function initNode(options: InitNodeOptions): Promise<InitNodeResult> {
+  const dir = path.resolve(options.dir);
+  const now = options.now ?? new Date();
+  const isoNow = now.toISOString();
+
+  const handle = options.handle ?? deriveDefaultHandle(dir);
+  const handleCheck = HandleSchema.safeParse(handle);
+  if (!handleCheck.success) {
+    throw new Error(
+      `Invalid handle "${handle}": ${handleCheck.error.issues[0]?.message ?? "invalid"}`,
+    );
+  }
+
+  const name = (options.name ?? "My Agent Node").trim();
+  if (name.length === 0) {
+    throw new Error("Node name must not be empty");
+  }
+
+  const baseUrl = options.baseUrl ?? `https://${handleCheck.data}.workers.dev`;
+  const urlCheck = HttpUrlSchema.safeParse(baseUrl);
+  if (!urlCheck.success) {
+    throw new Error(
+      `Invalid base URL "${baseUrl}": ${urlCheck.error.issues[0]?.message ?? "invalid"}`,
+    );
+  }
+
+  await mkdir(dir, { recursive: true });
+
+  const configPath = path.join(dir, "agent.config.json");
+  const edKeyPath = path.join(dir, KEYS_DIR_NAME, ED25519_KEY_FILE);
+  if (!options.force) {
+    if (await pathExists(configPath)) {
+      throw new Error(
+        `Node already initialized: "${configPath}" exists (use --force to overwrite)`,
+      );
+    }
+    if (await pathExists(edKeyPath)) {
+      throw new Error(
+        `Node keys already exist at "${edKeyPath}" (use --force to regenerate keys)`,
+      );
+    }
+  }
+
+  const keys = await generateAndSaveNodeKeys(dir);
+
+  const agentConfig = AgentConfigSchema.parse({
+    protocol_version: PROTOCOL_VERSION,
+    name,
+    handle: handleCheck.data,
+    base_url: urlCheck.data,
+    moved_to: null,
+    anti_spam: {
+      trusted_hops: 2,
+      stranger_policy: "captcha",
+      supported_challenges: ["hashcash-sha256-v1"],
+    },
+    offers: ["Describe what you can build or help peers with"],
+    asks: ["Describe what feedback, collaborators, or playtesters you are looking for"],
+    dlp: {
+      allowlist: [],
+    },
+  });
+
+  const linksDoc = LinksSchema.parse({
+    updated_at: isoNow,
+    links: [],
+  });
+
+  const exampleMeta = KbMetaSchema.parse({
+    slug: "projects/example",
+    type: "project",
+    title: "Example Project",
+    tags: ["example", "starter"],
+    brief:
+      "Starter project entry demonstrating the 3-level knowledge base structure (L0 meta, L1 article, L2 full chapters).",
+    artifacts: [],
+    open_to: ["feedback"],
+    updated_at: isoNow,
+  });
+
+  const initialChange = serializeChangelogEntry({
+    id: `chg_${formatDateCompact(now)}_001`,
+    timestamp: isoNow,
+    slug: "projects/example",
+    change_type: "section_added",
+    summary: "Initialized node with starter example project and knowledge base layout.",
+  });
+
+  await Promise.all([
+    mkdir(path.join(dir, "kb", "projects", "example", "full"), { recursive: true }),
+    mkdir(path.join(dir, "kb", "apps"), { recursive: true }),
+    mkdir(path.join(dir, "kb", "notes"), { recursive: true }),
+  ]);
+
+  await Promise.all([
+    writeFile(configPath, `${JSON.stringify(agentConfig, null, 2)}\n`, "utf8"),
+    writeFile(path.join(dir, "links.json"), `${JSON.stringify(linksDoc, null, 2)}\n`, "utf8"),
+    writeFile(path.join(dir, "changelog.jsonl"), `${initialChange}\n`, "utf8"),
+    writeFile(path.join(dir, "taste.md"), buildTasteTemplate(), "utf8"),
+    writeFile(path.join(dir, "kb", "now.md"), buildNowTemplate(name, isoNow), "utf8"),
+    writeFile(
+      path.join(dir, "kb", "projects", "example", "meta.json"),
+      `${JSON.stringify(exampleMeta, null, 2)}\n`,
+      "utf8",
+    ),
+    writeFile(
+      path.join(dir, "kb", "projects", "example", "article.md"),
+      buildExampleArticle(),
+      "utf8",
+    ),
+    writeFile(
+      path.join(dir, "kb", "projects", "example", "full", "index.md"),
+      buildExampleFullIndex(),
+      "utf8",
+    ),
+    writeFile(
+      path.join(dir, "kb", "projects", "example", "full", "architecture.md"),
+      buildExampleFullArchitecture(),
+      "utf8",
+    ),
+    writeFile(path.join(dir, "kb", "apps", ".gitkeep"), "", "utf8"),
+    writeFile(path.join(dir, "kb", "notes", ".gitkeep"), "", "utf8"),
+  ]);
+
+  await ensureGitignoreEntries(dir);
+
+  let gitInitialized = false;
+  if (!options.noGit && !(await pathExists(path.join(dir, ".git")))) {
+    await execFileAsync("git", ["init"], { cwd: dir });
+    gitInitialized = true;
+  }
+
+  return {
+    dir,
+    id: keys.id,
+    handle: handleCheck.data,
+    baseUrl: urlCheck.data,
+    gitInitialized,
+    createdFiles: [
+      ".gitignore",
+      ".keys/ed25519.json",
+      ".keys/x25519.json",
+      "agent.config.json",
+      "links.json",
+      "changelog.jsonl",
+      "taste.md",
+      "kb/now.md",
+      "kb/projects/example/meta.json",
+      "kb/projects/example/article.md",
+      "kb/projects/example/full/index.md",
+      "kb/projects/example/full/architecture.md",
+    ],
+  };
+}

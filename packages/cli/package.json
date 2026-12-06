@@ -1,0 +1,21 @@
+{
+  "name": "@kbnet/cli",
+  "version": "0.1.0",
+  "description": "CLI utility (kbnet) for Personal Agent Site Kit",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "kbnet": "./dist/bin.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@kbnet/protocol": "0.1.0"
+  }
+}

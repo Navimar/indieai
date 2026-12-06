@@ -1,0 +1,648 @@
+import path from "node:path";
+import {
+  LinkRelationSchema,
+  PROTOCOL_VERSION,
+  type LinkRelation,
+} from "@kbnet/protocol";
+import { buildNode } from "./build.js";
+import { postComment } from "./comment.js";
+import { deployNode, type DeployOptions } from "./deploy.js";
+import { runDigest } from "./digest.js";
+import { followUrl } from "./follow.js";
+import { initNode } from "./init.js";
+
+export interface CliIo {
+  stdout: (message: string) => void;
+  stderr: (message: string) => void;
+  cwd?: string;
+  env?: Record<string, string | undefined>;
+  fetchImpl?: typeof fetch;
+  confirmDeploy?: DeployOptions["confirm"];
+  runWrangler?: DeployOptions["runWrangler"];
+}
+
+const HELP_TEXT = `kbnet — Personal Agent Site Kit CLI (protocol v${PROTOCOL_VERSION})
+
+Usage:
+  kbnet init [dir] [options]
+  kbnet build [dir] [options]
+  kbnet deploy [dir] [options]
+  kbnet follow <url> [options]
+  kbnet digest [dir] [options]
+  kbnet comment <node-url> <slug> "<text>" [options]
+  kbnet --help | --version
+
+Commands:
+  init [dir]      Initialize a local kbnet node (kb/, keys, configs, .gitignore, git)
+    --dir <path>          Target directory (default: current working directory)
+    --name <name>         Display name for the node
+    --handle <handle>     Node handle ([a-z0-9_-])
+    --base-url <url>      Public base URL (default: https://<handle>.workers.dev)
+    --no-git              Skip running "git init"
+    --force               Overwrite existing agent.config.json / .keys/
+
+  build [dir]     Validate schemas, run DLP secret scan, and build dist/
+    --dir <path>          Node root directory (default: current working directory)
+    --out <path>          Output directory (default: <dir>/dist)
+    --timestamp <iso>     Override deterministic build timestamp (ISO-8601)
+
+  deploy [dir]    Build (or verify fresh dist/), show DLP & diff summary, confirm, and run wrangler deploy
+    --dir <path>          Node root directory (default: current working directory)
+    --out <path>          Output directory (default: <dir>/dist)
+    --wrangler-config <p> Path to wrangler.toml (auto-detected if omitted)
+    --skip-build          Reuse existing fresh dist/ (still runs DLP scan)
+    --dry-run             Show deploy preview summary without running wrangler
+
+  follow <url>    Fetch /.well-known/agent.json (or save as web) and update links.json
+    --dir <path>          Node root directory (default: current working directory)
+    --tags <a,b>          Comma-separated tags (repeatable)
+    --note "<text>"       Optional human note about the source
+    --relation <rel>      friend | trusted | follows | recommends | uses | inspired_by
+
+  digest [dir]    Crawl subscriptions, sanitize (0 tokens), run isolated 0-tools reader -> digest.md
+    --dir <path>          Node root directory (default: current working directory)
+    --since <cursor>      Override starting cursor (id or ISO date)
+    --hops <1|2>          Crawl depth across links.json (default: 1)
+    --out <path>          Output markdown path (default: <dir>/digest.md)
+    --no-llm              Deterministic 0-token digest without an LLM API key
+    --max-nodes <n>       Maximum nodes/sources to visit (default: 50)
+    --max-bytes <n>       Maximum total bytes to download (default: 1048576)
+
+  comment <node-url> <slug> "<text>"
+                  Sign with .keys/ed25519.json and POST to /kb/<slug>/comments
+    --dir <path>          Node root directory (default: current working directory)
+    --reply-to <id>       Optional parent comment ID
+`;
+
+function parsePositiveInt(raw: string, flag: string): number {
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`Invalid integer for "${flag}": ${raw}`);
+  }
+  const value = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`Value for "${flag}" must be a positive integer, got ${raw}`);
+  }
+  return value;
+}
+
+function parseInitArgs(
+  args: readonly string[],
+  defaultCwd: string,
+): {
+  dir: string;
+  name?: string;
+  handle?: string;
+  baseUrl?: string;
+  noGit: boolean;
+  force: boolean;
+  help: boolean;
+} {
+  let dir: string | undefined;
+  let name: string | undefined;
+  let handle: string | undefined;
+  let baseUrl: string | undefined;
+  let noGit = false;
+  let force = false;
+  let help = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "-h" || arg === "--help") {
+      help = true;
+    } else if (arg === "--no-git") {
+      noGit = true;
+    } else if (arg === "--force") {
+      force = true;
+    } else if (arg === "--dir" || arg === "--name" || arg === "--handle" || arg === "--base-url") {
+      const value = args[i + 1];
+      if (!value || value.startsWith("-")) {
+        throw new Error(`Missing value for option "${arg}"`);
+      }
+      i += 1;
+      if (arg === "--dir") dir = value;
+      else if (arg === "--name") name = value;
+      else if (arg === "--handle") handle = value;
+      else if (arg === "--base-url") baseUrl = value;
+    } else if (arg.startsWith("-")) {
+      throw new Error(`Unknown option for "kbnet init": ${arg}`);
+    } else if (dir === undefined) {
+      dir = arg;
+    } else {
+      throw new Error(`Unexpected positional argument for "kbnet init": ${arg}`);
+    }
+  }
+
+  return {
+    dir: dir ?? defaultCwd,
+    ...(name !== undefined ? { name } : {}),
+    ...(handle !== undefined ? { handle } : {}),
+    ...(baseUrl !== undefined ? { baseUrl } : {}),
+    noGit,
+    force,
+    help,
+  };
+}
+
+function parseBuildArgs(
+  args: readonly string[],
+  defaultCwd: string,
+): {
+  dir: string;
+  outDir?: string;
+  timestamp?: string;
+  help: boolean;
+} {
+  let dir: string | undefined;
+  let outDir: string | undefined;
+  let timestamp: string | undefined;
+  let help = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "-h" || arg === "--help") {
+      help = true;
+    } else if (arg === "--dir" || arg === "--out" || arg === "--timestamp") {
+      const value = args[i + 1];
+      if (!value || value.startsWith("-")) {
+        throw new Error(`Missing value for option "${arg}"`);
+      }
+      i += 1;
+      if (arg === "--dir") dir = value;
+      else if (arg === "--out") outDir = value;
+      else if (arg === "--timestamp") timestamp = value;
+    } else if (arg.startsWith("-")) {
+      throw new Error(`Unknown option for "kbnet build": ${arg}`);
+    } else if (dir === undefined) {
+      dir = arg;
+    } else {
+      throw new Error(`Unexpected positional argument for "kbnet build": ${arg}`);
+    }
+  }
+
+  return {
+    dir: dir ?? defaultCwd,
+    ...(outDir !== undefined ? { outDir } : {}),
+    ...(timestamp !== undefined ? { timestamp } : {}),
+    help,
+  };
+}
+
+function parseFollowArgs(
+  args: readonly string[],
+  defaultCwd: string,
+): {
+  dir: string;
+  url?: string;
+  tags: string[];
+  note?: string;
+  relation?: LinkRelation;
+  help: boolean;
+} {
+  let dir: string | undefined;
+  let url: string | undefined;
+  const tags: string[] = [];
+  let note: string | undefined;
+  let relation: LinkRelation | undefined;
+  let help = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "-h" || arg === "--help") {
+      help = true;
+    } else if (arg === "--dir" || arg === "--tags" || arg === "--tag" || arg === "--relation") {
+      const value = args[i + 1];
+      if (!value || value.startsWith("-")) {
+        throw new Error(`Missing value for option "${arg}"`);
+      }
+      i += 1;
+      if (arg === "--dir") dir = value;
+      else if (arg === "--tags" || arg === "--tag") tags.push(value);
+      else if (arg === "--relation") {
+        const parsed = LinkRelationSchema.safeParse(value);
+        if (!parsed.success) {
+          throw new Error(`Invalid value for "--relation": ${value}`);
+        }
+        relation = parsed.data;
+      }
+    } else if (arg === "--note") {
+      const value = args[i + 1];
+      if (value === undefined) {
+        throw new Error('Missing value for option "--note"');
+      }
+      i += 1;
+      note = value;
+    } else if (arg.startsWith("-")) {
+      throw new Error(`Unknown option for "kbnet follow": ${arg}`);
+    } else if (url === undefined) {
+      url = arg;
+    } else {
+      throw new Error(`Unexpected positional argument for "kbnet follow": ${arg}`);
+    }
+  }
+
+  return {
+    dir: dir ?? defaultCwd,
+    ...(url !== undefined ? { url } : {}),
+    tags,
+    ...(note !== undefined ? { note } : {}),
+    ...(relation !== undefined ? { relation } : {}),
+    help,
+  };
+}
+
+function parseDigestArgs(
+  args: readonly string[],
+  defaultCwd: string,
+): {
+  dir: string;
+  since?: string;
+  hops: 1 | 2;
+  outPath?: string;
+  noLlm: boolean;
+  maxNodes?: number;
+  maxBytes?: number;
+  help: boolean;
+} {
+  let dir: string | undefined;
+  let since: string | undefined;
+  let hops: 1 | 2 = 1;
+  let outPath: string | undefined;
+  let noLlm = false;
+  let maxNodes: number | undefined;
+  let maxBytes: number | undefined;
+  let help = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "-h" || arg === "--help") {
+      help = true;
+    } else if (arg === "--no-llm") {
+      noLlm = true;
+    } else if (arg === "--since") {
+      const value = args[i + 1];
+      if (value === undefined) {
+        throw new Error('Missing value for option "--since"');
+      }
+      i += 1;
+      since = value;
+    } else if (
+      arg === "--dir" ||
+      arg === "--hops" ||
+      arg === "--out" ||
+      arg === "--max-nodes" ||
+      arg === "--max-bytes"
+    ) {
+      const value = args[i + 1];
+      if (!value || value.startsWith("-")) {
+        throw new Error(`Missing value for option "${arg}"`);
+      }
+      i += 1;
+      if (arg === "--dir") dir = value;
+      else if (arg === "--out") outPath = value;
+      else if (arg === "--hops") {
+        const parsedHops = parsePositiveInt(value, "--hops");
+        if (parsedHops !== 1 && parsedHops !== 2) {
+          throw new Error(`"--hops" must be 1 or 2, got ${value}`);
+        }
+        hops = parsedHops;
+      } else if (arg === "--max-nodes") {
+        maxNodes = parsePositiveInt(value, "--max-nodes");
+      } else if (arg === "--max-bytes") {
+        maxBytes = parsePositiveInt(value, "--max-bytes");
+      }
+    } else if (arg.startsWith("-")) {
+      throw new Error(`Unknown option for "kbnet digest": ${arg}`);
+    } else if (dir === undefined) {
+      dir = arg;
+    } else {
+      throw new Error(`Unexpected positional argument for "kbnet digest": ${arg}`);
+    }
+  }
+
+  const resolvedDir = path.resolve(defaultCwd, dir ?? ".");
+  const resolvedOut =
+    outPath !== undefined ? path.resolve(defaultCwd, outPath) : undefined;
+
+  return {
+    dir: resolvedDir,
+    ...(since !== undefined ? { since } : {}),
+    hops,
+    ...(resolvedOut !== undefined ? { outPath: resolvedOut } : {}),
+    noLlm,
+    ...(maxNodes !== undefined ? { maxNodes } : {}),
+    ...(maxBytes !== undefined ? { maxBytes } : {}),
+    help,
+  };
+}
+
+function parseCommentArgs(
+  args: readonly string[],
+  defaultCwd: string,
+): {
+  dir: string;
+  nodeUrl?: string;
+  slug?: string;
+  text?: string;
+  replyTo?: string;
+  help: boolean;
+} {
+  let dir: string | undefined;
+  let replyTo: string | undefined;
+  const positional: string[] = [];
+  let help = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "-h" || arg === "--help") {
+      help = true;
+    } else if (arg === "--dir" || arg === "--reply-to") {
+      const value = args[i + 1];
+      if (!value || value.startsWith("-")) {
+        throw new Error(`Missing value for option "${arg}"`);
+      }
+      i += 1;
+      if (arg === "--dir") dir = value;
+      else if (arg === "--reply-to") replyTo = value;
+    } else if (arg.startsWith("-")) {
+      throw new Error(`Unknown option for "kbnet comment": ${arg}`);
+    } else {
+      positional.push(arg);
+    }
+  }
+
+  if (positional.length > 3) {
+    throw new Error(`Unexpected positional argument for "kbnet comment": ${positional[3]}`);
+  }
+
+  return {
+    dir: path.resolve(defaultCwd, dir ?? "."),
+    ...(positional[0] !== undefined ? { nodeUrl: positional[0] } : {}),
+    ...(positional[1] !== undefined ? { slug: positional[1] } : {}),
+    ...(positional[2] !== undefined ? { text: positional[2] } : {}),
+    ...(replyTo !== undefined ? { replyTo } : {}),
+    help,
+  };
+}
+
+function parseDeployArgs(
+  args: readonly string[],
+  defaultCwd: string,
+): {
+  dir: string;
+  outDir?: string;
+  wranglerConfig?: string;
+  skipBuild: boolean;
+  dryRun: boolean;
+  help: boolean;
+} {
+  let dir: string | undefined;
+  let outDir: string | undefined;
+  let wranglerConfig: string | undefined;
+  let skipBuild = false;
+  let dryRun = false;
+  let help = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "-h" || arg === "--help") {
+      help = true;
+    } else if (arg === "--skip-build") {
+      skipBuild = true;
+    } else if (arg === "--dry-run") {
+      dryRun = true;
+    } else if (arg === "--dir" || arg === "--out" || arg === "--wrangler-config") {
+      const value = args[i + 1];
+      if (!value || value.startsWith("-")) {
+        throw new Error(`Missing value for option "${arg}"`);
+      }
+      i += 1;
+      if (arg === "--dir") dir = value;
+      else if (arg === "--out") outDir = value;
+      else if (arg === "--wrangler-config") wranglerConfig = value;
+    } else if (arg.startsWith("-")) {
+      throw new Error(`Unknown option for "kbnet deploy": ${arg}`);
+    } else if (dir === undefined) {
+      dir = arg;
+    } else {
+      throw new Error(`Unexpected positional argument for "kbnet deploy": ${arg}`);
+    }
+  }
+
+  return {
+    dir: path.resolve(defaultCwd, dir ?? "."),
+    ...(outDir !== undefined ? { outDir: path.resolve(defaultCwd, outDir) } : {}),
+    ...(wranglerConfig !== undefined
+      ? { wranglerConfig: path.resolve(defaultCwd, wranglerConfig) }
+      : {}),
+    skipBuild,
+    dryRun,
+    help,
+  };
+}
+
+export async function runCli(
+  argv: readonly string[],
+  io: CliIo = {
+    stdout: (msg) => console.log(msg),
+    stderr: (msg) => console.error(msg),
+    cwd: process.cwd(),
+  },
+): Promise<number> {
+  const cwd = io.cwd ?? process.cwd();
+  const [command, ...rest] = argv;
+
+  if (!command || command === "-h" || command === "--help" || command === "help") {
+    io.stdout(HELP_TEXT.trimEnd());
+    return 0;
+  }
+
+  if (command === "-v" || command === "--version") {
+    io.stdout(`kbnet (protocol v${PROTOCOL_VERSION})`);
+    return 0;
+  }
+
+  try {
+    if (command === "init") {
+      const parsed = parseInitArgs(rest, cwd);
+      if (parsed.help) {
+        io.stdout(HELP_TEXT.trimEnd());
+        return 0;
+      }
+      const result = await initNode({
+        dir: path.resolve(cwd, parsed.dir),
+        ...(parsed.name !== undefined ? { name: parsed.name } : {}),
+        ...(parsed.handle !== undefined ? { handle: parsed.handle } : {}),
+        ...(parsed.baseUrl !== undefined ? { baseUrl: parsed.baseUrl } : {}),
+        noGit: parsed.noGit,
+        force: parsed.force,
+      });
+      io.stdout(
+        [
+          `Initialized kbnet node at ${result.dir}`,
+          `  Agent ID: ${result.id}`,
+          `  Handle:   @${result.handle}`,
+          `  Base URL: ${result.baseUrl}`,
+          `  Git:      ${result.gitInitialized ? "initialized" : "skipped/existing"}`,
+        ].join("\n"),
+      );
+      return 0;
+    }
+
+    if (command === "build") {
+      const parsed = parseBuildArgs(rest, cwd);
+      if (parsed.help) {
+        io.stdout(HELP_TEXT.trimEnd());
+        return 0;
+      }
+      const result = await buildNode({
+        dir: path.resolve(cwd, parsed.dir),
+        ...(parsed.outDir !== undefined ? { outDir: path.resolve(cwd, parsed.outDir) } : {}),
+        ...(parsed.timestamp !== undefined ? { timestamp: parsed.timestamp } : {}),
+      });
+      io.stdout(
+        [
+          `Built kbnet site into ${result.outDir}`,
+          `  Entries:      ${result.entriesCount}`,
+          `  Changes:      ${result.changesCount}`,
+          `  Trusted hop1: ${result.trustedHop1Count}`,
+          `  DLP scanned:  ${result.dlpFilesScanned} files (clean)`,
+          `  Files written:${result.filesWritten.length}`,
+        ].join("\n"),
+      );
+      return 0;
+    }
+
+    if (command === "follow") {
+      const parsed = parseFollowArgs(rest, cwd);
+      if (parsed.help) {
+        io.stdout(HELP_TEXT.trimEnd());
+        return 0;
+      }
+      if (!parsed.url) {
+        throw new Error('Usage: kbnet follow <url> [--tags ...] [--note "..."] [--relation ...]');
+      }
+      const result = await followUrl({
+        dir: path.resolve(cwd, parsed.dir),
+        url: parsed.url,
+        tags: parsed.tags,
+        ...(parsed.note !== undefined ? { note: parsed.note } : {}),
+        ...(parsed.relation !== undefined ? { relation: parsed.relation } : {}),
+        ...(io.fetchImpl !== undefined ? { fetchImpl: io.fetchImpl } : {}),
+      });
+      const lines = [
+        `${result.action === "added" ? "Added" : "Updated"} link in ${result.linksPath}`,
+        `  URL:      ${result.entry.url}`,
+        `  Kind:     ${result.entry.kind}`,
+        `  Relation: ${result.entry.relation}`,
+      ];
+      if (result.entry.pubkey) {
+        lines.push(`  Pubkey:   ${result.entry.pubkey}`);
+      }
+      if (result.entry.tags.length > 0) {
+        lines.push(`  Tags:     ${result.entry.tags.join(", ")}`);
+      }
+      if (result.entry.note) {
+        lines.push(`  Note:     ${result.entry.note}`);
+      }
+      lines.push(`  Total:    ${result.totalLinks} link(s)`);
+      io.stdout(lines.join("\n"));
+      return 0;
+    }
+
+    if (command === "digest") {
+      const parsed = parseDigestArgs(rest, cwd);
+      if (parsed.help) {
+        io.stdout(HELP_TEXT.trimEnd());
+        return 0;
+      }
+      const result = await runDigest({
+        dir: parsed.dir,
+        ...(parsed.since !== undefined ? { since: parsed.since } : {}),
+        hops: parsed.hops,
+        ...(parsed.outPath !== undefined ? { outPath: parsed.outPath } : {}),
+        noLlm: parsed.noLlm,
+        quotas: {
+          ...(parsed.maxNodes !== undefined ? { maxNodes: parsed.maxNodes } : {}),
+          ...(parsed.maxBytes !== undefined ? { maxTotalBytes: parsed.maxBytes } : {}),
+        },
+        ...(io.env !== undefined ? { env: io.env } : {}),
+        ...(io.fetchImpl !== undefined ? { fetchImpl: io.fetchImpl } : {}),
+      });
+      io.stdout(
+        [
+          `Digest written to ${result.outPath}`,
+          `  Mode:     ${result.mode === "llm" ? "isolated 0-tools LLM" : "deterministic (--no-llm)"}`,
+          `  Hops:     ${result.hops}`,
+          `  Scanned:  ${result.nodesVisited} source(s), ${result.sourcesWithUpdates} with updates`,
+          `  Items:    ${result.items.length}`,
+          `  State:    ${result.statePath}`,
+        ].join("\n"),
+      );
+      return 0;
+    }
+
+    if (command === "comment") {
+      const parsed = parseCommentArgs(rest, cwd);
+      if (parsed.help) {
+        io.stdout(HELP_TEXT.trimEnd());
+        return 0;
+      }
+      if (!parsed.nodeUrl || !parsed.slug || !parsed.text) {
+        throw new Error('Usage: kbnet comment <node-url> <slug> "<text>" [--reply-to <id>]');
+      }
+      const result = await postComment({
+        dir: parsed.dir,
+        nodeUrl: parsed.nodeUrl,
+        slug: parsed.slug,
+        text: parsed.text,
+        ...(parsed.replyTo !== undefined ? { replyTo: parsed.replyTo } : {}),
+        ...(io.fetchImpl !== undefined ? { fetchImpl: io.fetchImpl } : {}),
+      });
+      io.stdout(
+        [
+          `Comment posted to ${result.endpointUrl} (HTTP ${result.status})`,
+          `  ID:     ${result.comment.id}`,
+          `  Author: ${result.comment.author_pubkey}`,
+          `  Slug:   ${result.comment.slug}`,
+        ].join("\n"),
+      );
+      return 0;
+    }
+
+    if (command === "deploy") {
+      const parsed = parseDeployArgs(rest, cwd);
+      if (parsed.help) {
+        io.stdout(HELP_TEXT.trimEnd());
+        return 0;
+      }
+      const result = await deployNode({
+        dir: parsed.dir,
+        ...(parsed.outDir !== undefined ? { outDir: parsed.outDir } : {}),
+        ...(parsed.wranglerConfig !== undefined ? { wranglerConfig: parsed.wranglerConfig } : {}),
+        skipBuild: parsed.skipBuild,
+        dryRun: parsed.dryRun,
+        stdout: io.stdout,
+        ...(io.confirmDeploy !== undefined ? { confirm: io.confirmDeploy } : {}),
+        ...(io.runWrangler !== undefined ? { runWrangler: io.runWrangler } : {}),
+      });
+
+      if (result.dryRun) {
+        io.stdout("Dry run complete — wrangler deploy was not executed.");
+        return 0;
+      }
+      if (result.aborted) {
+        io.stdout("Deploy cancelled (explicit confirmation required).");
+        return 1;
+      }
+      io.stdout(`Deploy completed successfully. State saved to ${result.statePath}`);
+      return 0;
+    }
+
+    io.stderr(`Unknown command "${command}". Run "kbnet --help" for usage.`);
+    return 1;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    io.stderr(message);
+    return 1;
+  }
+}

@@ -1,0 +1,25 @@
+import { PROTOCOL_VERSION } from "@kbnet/protocol";
+
+export interface CliInfo {
+  name: string;
+  protocolVersion: string;
+}
+
+export function getCliInfo(): CliInfo {
+  return {
+    name: "kbnet",
+    protocolVersion: PROTOCOL_VERSION,
+  };
+}
+
+export * from "./keys.js";
+export * from "./dlp.js";
+export * from "./sanitizer.js";
+export * from "./init.js";
+export * from "./build.js";
+export * from "./follow.js";
+export * from "./llm.js";
+export * from "./digest.js";
+export * from "./comment.js";
+export * from "./deploy.js";
+export * from "./cli.js";
