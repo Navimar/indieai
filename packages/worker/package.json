@@ -6,10 +6,11 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "files": [
-    "dist"
+    "dist",
+    "migrations"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && esbuild src/index.ts --bundle --format=esm --platform=neutral --main-fields=module,main --target=es2022 --minify --outfile=dist/bundle.js",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {

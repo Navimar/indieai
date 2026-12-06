@@ -1,12 +1,14 @@
 import { access, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   AgentConfigSchema,
   AgentPassportSchema,
   ChangesSchema,
   IndexSchema,
   LinksSchema,
+  PROTOCOL_VERSION,
   TrustedHop1Schema,
   formatAgentId,
   importEd25519PrivateKey,
@@ -92,6 +94,7 @@ describe("agentroll init and build e2e", () => {
     expect(gitignore).toContain(".keys/");
     expect(gitignore).toContain("taste.md");
     expect(gitignore).toContain("dist/");
+    expect(gitignore).toContain(".wrangler/");
 
     // Validate generated keys can be imported by Web Crypto
     const keys = await loadNodeKeys(dir);
@@ -119,6 +122,10 @@ describe("agentroll init and build e2e", () => {
     expect(changes[0]?.slug).toBe("projects/example");
 
     expect(await exists(path.join(dir, "taste.md"))).toBe(true);
+    expect(await exists(path.join(dir, "invite.md"))).toBe(true);
+    expect(await exists(path.join(dir, "wrangler.toml"))).toBe(true);
+    expect(await exists(path.join(dir, "worker", "index.js"))).toBe(true);
+    expect(await exists(path.join(dir, "worker", "migrations", "0001_init.sql"))).toBe(true);
     expect(await exists(path.join(dir, "kb", "now.md"))).toBe(true);
     expect(await exists(path.join(dir, "kb", "projects", "example", "meta.json"))).toBe(true);
     expect(await exists(path.join(dir, "kb", "projects", "example", "article.md"))).toBe(true);
@@ -402,5 +409,136 @@ describe("agentroll init and build e2e", () => {
     await writeFile(path.join(dir, "changelog.jsonl"), '{"bad": true}\n', "utf8");
 
     await expect(buildNode({ dir })).rejects.toThrow(/Invalid changelog entry at line 1/i);
+  });
+
+  it("runs standalone init -> build -> deploy --dry-run in an isolated directory outside the monorepo", async () => {
+    const dir = await makeTempDir("agentroll-standalone-");
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+
+    // 1. init in isolated directory
+    const initCode = await runCli(
+      [
+        "init",
+        "--name",
+        "Alice Standalone",
+        "--handle",
+        "alice_dev",
+        "--base-url",
+        "https://alice.workers.dev",
+      ],
+      { cwd: dir, stdout: (m) => stdout.push(m), stderr: (m) => stderr.push(m) },
+    );
+    expect(initCode).toBe(0);
+    expect(stderr).toEqual([]);
+
+    const wranglerPath = path.join(dir, "wrangler.toml");
+    const workerEntryPath = path.join(dir, "worker", "index.js");
+    const migrationPath = path.join(dir, "worker", "migrations", "0001_init.sql");
+    const invitePath = path.join(dir, "invite.md");
+
+    expect(await exists(wranglerPath)).toBe(true);
+    expect(await exists(workerEntryPath)).toBe(true);
+    expect(await exists(migrationPath)).toBe(true);
+    expect(await exists(invitePath)).toBe(true);
+    expect(await exists(path.join(dir, ".git"))).toBe(true);
+
+    const wranglerToml = await readFile(wranglerPath, "utf8");
+    expect(wranglerToml).toContain('name = "alice-dev-agentroll"');
+    expect(wranglerToml).toContain('main = "worker/index.js"');
+    expect(wranglerToml).toContain('directory = "./dist"');
+    expect(wranglerToml).toContain('binding = "ASSETS"');
+    expect(wranglerToml).toContain("run_worker_first = true");
+    expect(wranglerToml).toContain("[[d1_databases]]");
+    expect(wranglerToml).toContain('database_name = "alice-dev-agentroll-comments"');
+    expect(wranglerToml).toContain('database_id = "00000000-0000-0000-0000-000000000000"');
+    expect(wranglerToml).toContain('migrations_dir = "worker/migrations"');
+
+    const migrationSql = await readFile(migrationPath, "utf8");
+    expect(migrationSql).toContain("CREATE TABLE IF NOT EXISTS comments");
+    expect(migrationSql).toContain("CREATE TABLE IF NOT EXISTS replay_nonces");
+
+    const inviteMd = await readFile(invitePath, "utf8");
+    expect(inviteMd).toContain("https://alice.workers.dev");
+
+    const gitignore = await readFile(path.join(dir, ".gitignore"), "utf8");
+    expect(gitignore).toContain(".wrangler/");
+
+    // Verify generated worker/index.js is a self-contained runnable ESM bundle
+    const workerModule = (await import(pathToFileURL(workerEntryPath).href)) as {
+      default: { fetch: (req: Request) => Promise<Response> };
+    };
+    const healthRes = await workerModule.default.fetch(
+      new Request("https://alice.workers.dev/health"),
+    );
+    expect(healthRes.status).toBe(200);
+    expect(await healthRes.json()).toEqual({ ok: true, protocol_version: PROTOCOL_VERSION });
+
+    // 2. build in isolated directory
+    const buildOut: string[] = [];
+    const buildErr: string[] = [];
+    const buildCode = await runCli(["build"], {
+      cwd: dir,
+      stdout: (m) => buildOut.push(m),
+      stderr: (m) => buildErr.push(m),
+    });
+    expect(buildCode).toBe(0);
+    expect(buildErr).toEqual([]);
+    expect(await exists(path.join(dir, "dist", "index.json"))).toBe(true);
+    expect(await exists(path.join(dir, "dist", "llms.txt"))).toBe(true);
+    expect(await exists(path.join(dir, "dist", "invite.md"))).toBe(true);
+    expect(await exists(path.join(dir, "dist", ".well-known", "agent.json"))).toBe(true);
+    expect(await exists(path.join(dir, "dist", "trusted-hop1.json"))).toBe(true);
+
+    // 3. deploy --dry-run detects wrangler.toml, ./dist, and warns about placeholder D1 database_id
+    const dryRunOut: string[] = [];
+    const dryRunErr: string[] = [];
+    const dryRunCode = await runCli(["deploy", "--dry-run"], {
+      cwd: dir,
+      stdout: (m) => dryRunOut.push(m),
+      stderr: (m) => dryRunErr.push(m),
+    });
+    expect(dryRunCode).toBe(0);
+    expect(dryRunErr).toEqual([]);
+
+    const dryRunText = dryRunOut.join("\n");
+    expect(dryRunText).toContain(`Wrangler config: ${wranglerPath}`);
+    expect(dryRunText).toContain(`Dist dir:       ${path.join(dir, "dist")}`);
+    expect(dryRunText).toContain("DLP scan:       OK");
+    expect(dryRunText).toContain("placeholder database_id");
+    expect(dryRunText).toContain("npx wrangler d1 create alice-dev-agentroll-comments");
+    expect(dryRunText).toContain(
+      "npx wrangler d1 migrations apply alice-dev-agentroll-comments --remote",
+    );
+
+    // 4. Replacing placeholder database_id clears the D1 warning and deploy uses node root as cwd
+    await writeFile(
+      wranglerPath,
+      wranglerToml.replace(
+        "00000000-0000-0000-0000-000000000000",
+        "11111111-2222-3333-4444-555555555555",
+      ),
+      "utf8",
+    );
+
+    const configuredOut: string[] = [];
+    const wranglerCalls: Array<{ cwd: string; args: string[] }> = [];
+    const deployCode = await runCli(["deploy", "--skip-build"], {
+      cwd: dir,
+      stdout: (m) => configuredOut.push(m),
+      stderr: (m) => dryRunErr.push(m),
+      confirmDeploy: async () => true,
+      runWrangler: async (input) => {
+        wranglerCalls.push({ cwd: input.cwd, args: input.args });
+      },
+    });
+    expect(deployCode).toBe(0);
+    expect(configuredOut.join("\n")).not.toContain("placeholder database_id");
+    expect(wranglerCalls).toEqual([
+      {
+        cwd: dir,
+        args: ["deploy", "--config", wranglerPath],
+      },
+    ]);
   });
 });

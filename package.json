@@ -10,7 +10,7 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "npm run build -w @agentroll/protocol && npm run build -w @agentroll/cli && npm run build -w @agentroll/worker",
+    "build": "npm run build -w @agentroll/protocol && npm run build -w @agentroll/worker && npm run build -w @agentroll/cli",
     "typecheck": "npm run build -w @agentroll/protocol && npm run typecheck -w @agentroll/protocol && npm run typecheck -w @agentroll/cli && npm run typecheck -w @agentroll/worker",
     "test": "vitest run",
     "test:watch": "vitest"

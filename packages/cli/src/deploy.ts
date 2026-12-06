@@ -26,10 +26,16 @@ const DeployStateSchema = z
 
 export type DeployState = z.infer<typeof DeployStateSchema>;
 
+export interface WranglerD1PlaceholderInfo {
+  databaseName: string;
+  databaseId: string;
+}
+
 export interface DeploySummary {
   dir: string;
   outDir: string;
   wranglerConfigPath?: string;
+  d1Placeholder?: WranglerD1PlaceholderInfo;
   buildRan: boolean;
   dlpOk: boolean;
   dlpFilesScanned: number;
@@ -243,6 +249,28 @@ async function findWranglerConfig(
   return undefined;
 }
 
+export async function detectWranglerD1Placeholder(
+  wranglerConfigPath?: string,
+): Promise<WranglerD1PlaceholderInfo | undefined> {
+  if (!wranglerConfigPath) {
+    return undefined;
+  }
+  try {
+    const raw = await readFile(wranglerConfigPath, "utf8");
+    const idMatch = /^\s*database_id\s*=\s*["'](00000000-[0-9a-fA-F-]+)["']/m.exec(raw);
+    if (!idMatch?.[1]) {
+      return undefined;
+    }
+    const nameMatch = /^\s*database_name\s*=\s*["']([^"']+)["']/m.exec(raw);
+    return {
+      databaseName: nameMatch?.[1] ?? "agentroll-comments",
+      databaseId: idMatch[1],
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 async function readDlpAllowlist(nodeDir: string) {
   try {
     const raw = await readFile(path.join(nodeDir, "agent.config.json"), "utf8");
@@ -297,6 +325,17 @@ export function formatDeploySummary(summary: DeploySummary): string {
     if (summary.newChanges.length > 10) {
       lines.push(`    ... and ${summary.newChanges.length - 10} more`);
     }
+  }
+
+  if (summary.d1Placeholder) {
+    const { databaseName, databaseId } = summary.d1Placeholder;
+    lines.push(
+      `  WARNING: wrangler.toml still uses placeholder database_id ("${databaseId}").`,
+    );
+    lines.push("  Run these two one-time commands before your first real deploy:");
+    lines.push(`    1. npx wrangler d1 create ${databaseName}`);
+    lines.push("       (copy the returned database_id into wrangler.toml)");
+    lines.push(`    2. npx wrangler d1 migrations apply ${databaseName} --remote`);
   }
 
   return lines.join("\n");
@@ -401,11 +440,13 @@ export async function deployNode(options: DeployOptions): Promise<DeployResult> 
 
   const newChanges = nextChanges.filter((ch) => !baselineChangeIds.has(ch.id));
   const wranglerConfigPath = await findWranglerConfig(dir, options.wranglerConfig);
+  const d1Placeholder = await detectWranglerD1Placeholder(wranglerConfigPath);
 
   const summary: DeploySummary = {
     dir,
     outDir,
     ...(wranglerConfigPath !== undefined ? { wranglerConfigPath } : {}),
+    ...(d1Placeholder !== undefined ? { d1Placeholder } : {}),
     buildRan,
     dlpOk: true,
     dlpFilesScanned,

@@ -33,7 +33,7 @@ Usage:
   agentroll --help | --version
 
 Commands:
-  init [dir]      Initialize a local agentroll node (kb/, keys, configs, .gitignore, git)
+  init [dir]      Initialize a standalone agentroll node (kb/, worker/, wrangler.toml, keys, .gitignore, git)
     --dir <path>          Target directory (default: current working directory)
     --name <name>         Display name for the node
     --handle <handle>     Node handle ([a-z0-9_-])

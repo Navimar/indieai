@@ -16,6 +16,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@agentroll/protocol": "0.1.0"
+    "@agentroll/protocol": "0.1.0",
+    "@agentroll/worker": "0.1.0"
   }
 }
