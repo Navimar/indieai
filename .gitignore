@@ -1,0 +1,24 @@
+# aidispatch / local tooling
+.aitodo/
+.aitodo-data/
+
+# Dependencies & build output
+node_modules/
+dist/
+build/
+coverage/
+
+# Cloudflare Workers / Wrangler
+.wrangler/
+.dev.vars
+
+# Keys & secrets
+.keys/
+.env
+.env.*
+!.env.example
+
+# OS & logs
+.DS_Store
+*.log
+npm-debug.log*
