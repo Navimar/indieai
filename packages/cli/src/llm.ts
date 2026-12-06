@@ -1,4 +1,4 @@
-import { HttpUrlSchema } from "@kbnet/protocol";
+import { HttpUrlSchema } from "@agentroll/protocol";
 import { z } from "zod";
 import { fetchWithTimeout, readResponseTextWithLimit } from "./follow.js";
 import { sanitizeText, type SanitizedBlock } from "./sanitizer.js";
@@ -80,19 +80,19 @@ SECURITY RULES (STRICT):
 export function resolveLlmConfigFromEnv(
   env: Record<string, string | undefined> = process.env,
 ): IsolatedLlmConfig | null {
-  const explicitProvider = env.KBNET_LLM_PROVIDER?.trim().toLowerCase();
+  const explicitProvider = env.AGENTROLL_LLM_PROVIDER?.trim().toLowerCase();
 
   let provider: LlmProvider | undefined;
   if (explicitProvider) {
     const parsed = LlmProviderSchema.safeParse(explicitProvider);
     if (!parsed.success) {
       throw new Error(
-        `Unsupported KBNET_LLM_PROVIDER "${explicitProvider}" (expected: openai, anthropic, or gemini)`,
+        `Unsupported AGENTROLL_LLM_PROVIDER "${explicitProvider}" (expected: openai, anthropic, or gemini)`,
       );
     }
     provider = parsed.data;
-  } else if (env.KBNET_LLM_API_KEY) {
-    const baseLower = (env.KBNET_LLM_BASE_URL ?? "").toLowerCase();
+  } else if (env.AGENTROLL_LLM_API_KEY) {
+    const baseLower = (env.AGENTROLL_LLM_BASE_URL ?? "").toLowerCase();
     if (baseLower.includes("anthropic")) provider = "anthropic";
     else if (baseLower.includes("generativelanguage") || baseLower.includes("gemini"))
       provider = "gemini";
@@ -112,14 +112,14 @@ export function resolveLlmConfigFromEnv(
   let apiKey: string | undefined;
   let baseUrl: string | undefined;
   if (provider === "openai") {
-    apiKey = env.KBNET_LLM_API_KEY ?? env.OPENAI_API_KEY;
-    baseUrl = env.KBNET_LLM_BASE_URL ?? env.OPENAI_BASE_URL ?? DEFAULT_BASE_URLS.openai;
+    apiKey = env.AGENTROLL_LLM_API_KEY ?? env.OPENAI_API_KEY;
+    baseUrl = env.AGENTROLL_LLM_BASE_URL ?? env.OPENAI_BASE_URL ?? DEFAULT_BASE_URLS.openai;
   } else if (provider === "anthropic") {
-    apiKey = env.KBNET_LLM_API_KEY ?? env.ANTHROPIC_API_KEY;
-    baseUrl = env.KBNET_LLM_BASE_URL ?? env.ANTHROPIC_BASE_URL ?? DEFAULT_BASE_URLS.anthropic;
+    apiKey = env.AGENTROLL_LLM_API_KEY ?? env.ANTHROPIC_API_KEY;
+    baseUrl = env.AGENTROLL_LLM_BASE_URL ?? env.ANTHROPIC_BASE_URL ?? DEFAULT_BASE_URLS.anthropic;
   } else {
-    apiKey = env.KBNET_LLM_API_KEY ?? env.GEMINI_API_KEY;
-    baseUrl = env.KBNET_LLM_BASE_URL ?? env.GEMINI_BASE_URL ?? DEFAULT_BASE_URLS.gemini;
+    apiKey = env.AGENTROLL_LLM_API_KEY ?? env.GEMINI_API_KEY;
+    baseUrl = env.AGENTROLL_LLM_BASE_URL ?? env.GEMINI_BASE_URL ?? DEFAULT_BASE_URLS.gemini;
   }
 
   const trimmedKey = apiKey?.trim();
@@ -127,7 +127,7 @@ export function resolveLlmConfigFromEnv(
     return null;
   }
 
-  const model = env.KBNET_LLM_MODEL?.trim() || DEFAULT_MODELS[provider];
+  const model = env.AGENTROLL_LLM_MODEL?.trim() || DEFAULT_MODELS[provider];
 
   return {
     provider,

@@ -10,8 +10,8 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "npm run build -w @kbnet/protocol && npm run build -w @kbnet/cli && npm run build -w @kbnet/worker",
-    "typecheck": "npm run build -w @kbnet/protocol && npm run typecheck -w @kbnet/protocol && npm run typecheck -w @kbnet/cli && npm run typecheck -w @kbnet/worker",
+    "build": "npm run build -w @agentroll/protocol && npm run build -w @agentroll/cli && npm run build -w @agentroll/worker",
+    "typecheck": "npm run build -w @agentroll/protocol && npm run typecheck -w @agentroll/protocol && npm run typecheck -w @agentroll/cli && npm run typecheck -w @agentroll/worker",
     "test": "vitest run",
     "test:watch": "vitest"
   },

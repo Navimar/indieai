@@ -1,4 +1,4 @@
-import type { Comment, CommentStatus } from "@kbnet/protocol";
+import type { Comment, CommentStatus } from "@agentroll/protocol";
 import type { D1Database } from "./types.js";
 
 interface CommentRow {

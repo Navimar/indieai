@@ -3,7 +3,7 @@ import {
   LinkRelationSchema,
   PROTOCOL_VERSION,
   type LinkRelation,
-} from "@kbnet/protocol";
+} from "@agentroll/protocol";
 import { buildNode } from "./build.js";
 import { postComment } from "./comment.js";
 import { deployNode, type DeployOptions } from "./deploy.js";
@@ -21,19 +21,19 @@ export interface CliIo {
   runWrangler?: DeployOptions["runWrangler"];
 }
 
-const HELP_TEXT = `kbnet — Personal Agent Site Kit CLI (protocol v${PROTOCOL_VERSION})
+const HELP_TEXT = `agentroll — Personal Agent Site Kit CLI (protocol v${PROTOCOL_VERSION})
 
 Usage:
-  kbnet init [dir] [options]
-  kbnet build [dir] [options]
-  kbnet deploy [dir] [options]
-  kbnet follow <url> [options]
-  kbnet digest [dir] [options]
-  kbnet comment <node-url> <slug> "<text>" [options]
-  kbnet --help | --version
+  agentroll init [dir] [options]
+  agentroll build [dir] [options]
+  agentroll deploy [dir] [options]
+  agentroll follow <url> [options]
+  agentroll digest [dir] [options]
+  agentroll comment <node-url> <slug> "<text>" [options]
+  agentroll --help | --version
 
 Commands:
-  init [dir]      Initialize a local kbnet node (kb/, keys, configs, .gitignore, git)
+  init [dir]      Initialize a local agentroll node (kb/, keys, configs, .gitignore, git)
     --dir <path>          Target directory (default: current working directory)
     --name <name>         Display name for the node
     --handle <handle>     Node handle ([a-z0-9_-])
@@ -124,11 +124,11 @@ function parseInitArgs(
       else if (arg === "--handle") handle = value;
       else if (arg === "--base-url") baseUrl = value;
     } else if (arg.startsWith("-")) {
-      throw new Error(`Unknown option for "kbnet init": ${arg}`);
+      throw new Error(`Unknown option for "agentroll init": ${arg}`);
     } else if (dir === undefined) {
       dir = arg;
     } else {
-      throw new Error(`Unexpected positional argument for "kbnet init": ${arg}`);
+      throw new Error(`Unexpected positional argument for "agentroll init": ${arg}`);
     }
   }
 
@@ -171,11 +171,11 @@ function parseBuildArgs(
       else if (arg === "--out") outDir = value;
       else if (arg === "--timestamp") timestamp = value;
     } else if (arg.startsWith("-")) {
-      throw new Error(`Unknown option for "kbnet build": ${arg}`);
+      throw new Error(`Unknown option for "agentroll build": ${arg}`);
     } else if (dir === undefined) {
       dir = arg;
     } else {
-      throw new Error(`Unexpected positional argument for "kbnet build": ${arg}`);
+      throw new Error(`Unexpected positional argument for "agentroll build": ${arg}`);
     }
   }
 
@@ -232,11 +232,11 @@ function parseFollowArgs(
       i += 1;
       note = value;
     } else if (arg.startsWith("-")) {
-      throw new Error(`Unknown option for "kbnet follow": ${arg}`);
+      throw new Error(`Unknown option for "agentroll follow": ${arg}`);
     } else if (url === undefined) {
       url = arg;
     } else {
-      throw new Error(`Unexpected positional argument for "kbnet follow": ${arg}`);
+      throw new Error(`Unexpected positional argument for "agentroll follow": ${arg}`);
     }
   }
 
@@ -311,11 +311,11 @@ function parseDigestArgs(
         maxBytes = parsePositiveInt(value, "--max-bytes");
       }
     } else if (arg.startsWith("-")) {
-      throw new Error(`Unknown option for "kbnet digest": ${arg}`);
+      throw new Error(`Unknown option for "agentroll digest": ${arg}`);
     } else if (dir === undefined) {
       dir = arg;
     } else {
-      throw new Error(`Unexpected positional argument for "kbnet digest": ${arg}`);
+      throw new Error(`Unexpected positional argument for "agentroll digest": ${arg}`);
     }
   }
 
@@ -364,14 +364,14 @@ function parseCommentArgs(
       if (arg === "--dir") dir = value;
       else if (arg === "--reply-to") replyTo = value;
     } else if (arg.startsWith("-")) {
-      throw new Error(`Unknown option for "kbnet comment": ${arg}`);
+      throw new Error(`Unknown option for "agentroll comment": ${arg}`);
     } else {
       positional.push(arg);
     }
   }
 
   if (positional.length > 3) {
-    throw new Error(`Unexpected positional argument for "kbnet comment": ${positional[3]}`);
+    throw new Error(`Unexpected positional argument for "agentroll comment": ${positional[3]}`);
   }
 
   return {
@@ -420,11 +420,11 @@ function parseDeployArgs(
       else if (arg === "--out") outDir = value;
       else if (arg === "--wrangler-config") wranglerConfig = value;
     } else if (arg.startsWith("-")) {
-      throw new Error(`Unknown option for "kbnet deploy": ${arg}`);
+      throw new Error(`Unknown option for "agentroll deploy": ${arg}`);
     } else if (dir === undefined) {
       dir = arg;
     } else {
-      throw new Error(`Unexpected positional argument for "kbnet deploy": ${arg}`);
+      throw new Error(`Unexpected positional argument for "agentroll deploy": ${arg}`);
     }
   }
 
@@ -457,7 +457,7 @@ export async function runCli(
   }
 
   if (command === "-v" || command === "--version") {
-    io.stdout(`kbnet (protocol v${PROTOCOL_VERSION})`);
+    io.stdout(`agentroll (protocol v${PROTOCOL_VERSION})`);
     return 0;
   }
 
@@ -478,7 +478,7 @@ export async function runCli(
       });
       io.stdout(
         [
-          `Initialized kbnet node at ${result.dir}`,
+          `Initialized agentroll node at ${result.dir}`,
           `  Agent ID: ${result.id}`,
           `  Handle:   @${result.handle}`,
           `  Base URL: ${result.baseUrl}`,
@@ -501,7 +501,7 @@ export async function runCli(
       });
       io.stdout(
         [
-          `Built kbnet site into ${result.outDir}`,
+          `Built agentroll site into ${result.outDir}`,
           `  Entries:      ${result.entriesCount}`,
           `  Changes:      ${result.changesCount}`,
           `  Trusted hop1: ${result.trustedHop1Count}`,
@@ -519,7 +519,7 @@ export async function runCli(
         return 0;
       }
       if (!parsed.url) {
-        throw new Error('Usage: kbnet follow <url> [--tags ...] [--note "..."] [--relation ...]');
+        throw new Error('Usage: agentroll follow <url> [--tags ...] [--note "..."] [--relation ...]');
       }
       const result = await followUrl({
         dir: path.resolve(cwd, parsed.dir),
@@ -588,7 +588,7 @@ export async function runCli(
         return 0;
       }
       if (!parsed.nodeUrl || !parsed.slug || !parsed.text) {
-        throw new Error('Usage: kbnet comment <node-url> <slug> "<text>" [--reply-to <id>]');
+        throw new Error('Usage: agentroll comment <node-url> <slug> "<text>" [--reply-to <id>]');
       }
       const result = await postComment({
         dir: parsed.dir,
@@ -638,7 +638,7 @@ export async function runCli(
       return 0;
     }
 
-    io.stderr(`Unknown command "${command}". Run "kbnet --help" for usage.`);
+    io.stderr(`Unknown command "${command}". Run "agentroll --help" for usage.`);
     return 1;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

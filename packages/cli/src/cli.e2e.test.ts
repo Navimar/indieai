@@ -15,7 +15,7 @@ import {
   importX25519PublicKey,
   parseChangelogJsonl,
   serializeChangelogEntry,
-} from "@kbnet/protocol";
+} from "@agentroll/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildNode } from "./build.js";
 import { runCli } from "./cli.js";
@@ -25,7 +25,7 @@ import { loadNodeKeys } from "./keys.js";
 
 const tempDirs: string[] = [];
 
-async function makeTempDir(prefix = "kbnet-test-"): Promise<string> {
+async function makeTempDir(prefix = "agentroll-test-"): Promise<string> {
   const dir = await mkdtemp(path.join(os.tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
@@ -66,7 +66,7 @@ afterEach(async () => {
   }
 });
 
-describe("kbnet init and build e2e", () => {
+describe("agentroll init and build e2e", () => {
   it("initializes a complete node structure, valid keys, .gitignore, and optional git repo", async () => {
     const dir = await makeTempDir();
     // Pre-seed .gitignore with an existing entry to verify non-destructive append
@@ -137,7 +137,7 @@ describe("kbnet init and build e2e", () => {
     expect(await exists(path.join(dir, ".git"))).toBe(true);
   });
 
-  it("runs kbnet init -> kbnet build end-to-end and validates every generated artifact deterministically", async () => {
+  it("runs agentroll init -> agentroll build end-to-end and validates every generated artifact deterministically", async () => {
     const dir = await makeTempDir();
     const stdout: string[] = [];
     const stderr: string[] = [];
@@ -213,7 +213,7 @@ describe("kbnet init and build e2e", () => {
     const existingChangelog = await readFile(path.join(dir, "changelog.jsonl"), "utf8");
     const newChangeLine = serializeChangelogEntry({
       id: "chg_20261206_002",
-      timestamp: "2026-12-06T15:30:00Z",
+      timestamp: new Date(Date.now() + 60_000).toISOString(),
       slug: "projects/example",
       change_type: "artifact_release",
       summary: "Published build v0.4 with updated architecture notes.",
@@ -331,7 +331,7 @@ describe("kbnet init and build e2e", () => {
     }
   });
 
-  it("blocks kbnet build when DLP detects a secret and unblocks with a scoped allowlist", async () => {
+  it("blocks agentroll build when DLP detects a secret and unblocks with a scoped allowlist", async () => {
     const dir = await makeTempDir();
     await initNode({ dir, handle: "dlpcheck", name: "DLP Check", noGit: true });
 
@@ -384,7 +384,7 @@ describe("kbnet init and build e2e", () => {
     expect(await exists(path.join(dir, "dist", "index.json"))).toBe(true);
   });
 
-  it("rejects invalid protocol files during kbnet build", async () => {
+  it("rejects invalid protocol files during agentroll build", async () => {
     const dir = await makeTempDir();
     await initNode({ dir, handle: "invalidcheck", name: "Invalid Check", noGit: true });
 

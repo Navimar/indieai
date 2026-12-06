@@ -24,7 +24,7 @@ import {
   type LinksDocument,
   type TrustedHop1Document,
   type TrustedHop1Entry,
-} from "@kbnet/protocol";
+} from "@agentroll/protocol";
 import { DlpViolationError, scanNodeForDlp } from "./dlp.js";
 import { loadNodeKeys } from "./keys.js";
 

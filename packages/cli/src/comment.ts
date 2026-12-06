@@ -7,7 +7,7 @@ import {
   SlugSchema,
   createSignedHeaders,
   type Comment,
-} from "@kbnet/protocol";
+} from "@agentroll/protocol";
 import { fetchWithTimeout, normalizeUrl } from "./follow.js";
 import { loadNodeKeys } from "./keys.js";
 

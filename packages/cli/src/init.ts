@@ -10,7 +10,7 @@ import {
   LinksSchema,
   PROTOCOL_VERSION,
   serializeChangelogEntry,
-} from "@kbnet/protocol";
+} from "@agentroll/protocol";
 import { ED25519_KEY_FILE, KEYS_DIR_NAME, generateAndSaveNodeKeys } from "./keys.js";
 
 const execFileAsync = promisify(execFile);
@@ -19,7 +19,7 @@ export const REQUIRED_GITIGNORE_ENTRIES = [
   ".keys/",
   "taste.md",
   "dist/",
-  ".kbnet/",
+  ".agentroll/",
   "digest.md",
 ] as const;
 
@@ -99,7 +99,7 @@ export async function ensureGitignoreEntries(
   }
 
   const trimmed = existingContent.replace(/\s+$/, "");
-  const header = existed ? "" : "# kbnet local-only files (never commit)\n";
+  const header = existed ? "" : "# agentroll local-only files (never commit)\n";
   const prefix = trimmed.length > 0 ? `${trimmed}\n` : header;
   const nextContent = `${prefix}${missing.join("\n")}\n`;
   await writeFile(gitignorePath, nextContent, "utf8");
@@ -139,7 +139,7 @@ Current focus and active work for ${name} (initialized ${dateIso.slice(0, 10)}).
 function buildExampleArticle(): string {
   return `# Example Project
 
-This is a starter L1 overview page created by \`kbnet init\`. Replace it with your own project, game, app, or engineering write-up.
+This is a starter L1 overview page created by \`agentroll init\`. Replace it with your own project, game, app, or engineering write-up.
 
 ## Problem & Goals
 Describe what you are building, why it matters, and what currently works.
@@ -158,7 +158,7 @@ Describe what you are building, why it matters, and what currently works.
 function buildExampleFullIndex(): string {
   return `# Example Project — Full Documentation
 
-This directory holds the L2 deep-dive documentation for the project. \`kbnet build\` copies each chapter individually and compiles them into a single \`full.md\`.
+This directory holds the L2 deep-dive documentation for the project. \`agentroll build\` copies each chapter individually and compiles them into a single \`full.md\`.
 
 ## Chapters
 1. \`index.md\` — Overview and reading map

@@ -1,12 +1,12 @@
 {
-  "name": "@kbnet/cli",
+  "name": "@agentroll/cli",
   "version": "0.1.0",
-  "description": "CLI utility (kbnet) for Personal Agent Site Kit",
+  "description": "CLI utility (agentroll) for Personal Agent Site Kit",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "kbnet": "./dist/bin.js"
+    "agentroll": "./dist/bin.js"
   },
   "files": [
     "dist"
@@ -16,6 +16,6 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@kbnet/protocol": "0.1.0"
+    "@agentroll/protocol": "0.1.0"
   }
 }

@@ -15,7 +15,7 @@ import {
   type ChangesDocument,
   type Comment,
   type LinksDocument,
-} from "@kbnet/protocol";
+} from "@agentroll/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "./cli.js";
 import { postComment } from "./comment.js";
@@ -29,7 +29,7 @@ import { sanitizeExternalBlock } from "./sanitizer.js";
 
 const tempDirs: string[] = [];
 
-async function makeTempDir(prefix = "kbnet-int-"): Promise<string> {
+async function makeTempDir(prefix = "agentroll-int-"): Promise<string> {
   const dir = await mkdtemp(path.join(os.tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
@@ -229,8 +229,8 @@ afterEach(async () => {
   }
 });
 
-describe("kbnet follow, comment, digest, and deploy integration tests", () => {
-  it("kbnet follow detects agent-node vs web URL and updates links.json without duplicates", async () => {
+describe("agentroll follow, comment, digest, and deploy integration tests", () => {
+  it("agentroll follow detects agent-node vs web URL and updates links.json without duplicates", async () => {
     const dir = await makeTempDir();
     await initNode({ dir, name: "Igor", handle: "igor", noGit: true });
 
@@ -312,7 +312,7 @@ describe("kbnet follow, comment, digest, and deploy integration tests", () => {
     expect(vasyaEntry.note).toBe("Updated note for Vasya");
   });
 
-  it("kbnet comment signs POST /kb/<slug>/comments with local Ed25519 key and handles auth/errors", async () => {
+  it("agentroll comment signs POST /kb/<slug>/comments with local Ed25519 key and handles auth/errors", async () => {
     const dir = await makeTempDir();
     await initNode({
       dir,
@@ -399,7 +399,7 @@ describe("kbnet follow, comment, digest, and deploy integration tests", () => {
     ).rejects.toThrow(/403 untrusted_pubkey/i);
   });
 
-  it("kbnet digest runs 0-token sanitizer + --no-llm mode + hop-2 crawl + local cursor persistence", async () => {
+  it("agentroll digest runs 0-token sanitizer + --no-llm mode + hop-2 crawl + local cursor persistence", async () => {
     const dir = await makeTempDir();
     await initNode({ dir, name: "Igor", handle: "igor", noGit: true });
 
@@ -515,7 +515,7 @@ describe("kbnet follow, comment, digest, and deploy integration tests", () => {
     expect(rendered).not.toContain("\u202E");
     expect(rendered).not.toContain(hiddenInjection);
 
-    // Cursors saved locally in .kbnet/digest-state.json (and never in dist/)
+    // Cursors saved locally in .agentroll/digest-state.json (and never in dist/)
     const statePath = getDigestStatePath(dir);
     expect(await pathExists(statePath)).toBe(true);
     expect(await pathExists(path.join(dir, "dist"))).toBe(false);
@@ -562,7 +562,7 @@ describe("kbnet follow, comment, digest, and deploy integration tests", () => {
     expect(resQuota.warnings.some((w) => w.reason.includes("maxNodes quota"))).toBe(true);
   });
 
-  it("kbnet digest invokes isolated 0-tools LLM (OpenAI-compatible mock) with zero tools and strict JSON output", async () => {
+  it("agentroll digest invokes isolated 0-tools LLM (OpenAI-compatible mock) with zero tools and strict JSON output", async () => {
     const dir = await makeTempDir();
     await initNode({ dir, name: "Igor", handle: "igor", noGit: true });
 
@@ -648,10 +648,10 @@ describe("kbnet follow, comment, digest, and deploy integration tests", () => {
       stderr: (m) => stderr.push(m),
       fetchImpl,
       env: {
-        KBNET_LLM_PROVIDER: "openai",
-        KBNET_LLM_BASE_URL: "https://mock-llm.local/v1",
-        KBNET_LLM_API_KEY: "test-mock-key",
-        KBNET_LLM_MODEL: "mock-reader-mini",
+        AGENTROLL_LLM_PROVIDER: "openai",
+        AGENTROLL_LLM_BASE_URL: "https://mock-llm.local/v1",
+        AGENTROLL_LLM_API_KEY: "test-mock-key",
+        AGENTROLL_LLM_MODEL: "mock-reader-mini",
       },
     });
 
@@ -766,7 +766,7 @@ describe("kbnet follow, comment, digest, and deploy integration tests", () => {
     }
   });
 
-  it("kbnet deploy runs build + DLP check, prints diff summary, and requires explicit confirmation before wrangler deploy", async () => {
+  it("agentroll deploy runs build + DLP check, prints diff summary, and requires explicit confirmation before wrangler deploy", async () => {
     const dir = await makeTempDir();
     await initNode({ dir, name: "Igor", handle: "igor", noGit: true });
     await writeFile(

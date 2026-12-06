@@ -11,7 +11,7 @@ import {
   type CommentsListResponse,
   type CreateCommentResponse,
   type TrustedHop1Document,
-} from "@kbnet/protocol";
+} from "@agentroll/protocol";
 import { listApprovedComments, saveCommentWithReplayGuard } from "./storage.js";
 import type {
   ExecutionContextLike,

@@ -1,5 +1,5 @@
 /**
- * Minimal Cloudflare Workers binding types for `@kbnet/worker`.
+ * Minimal Cloudflare Workers binding types for `@agentroll/worker`.
  * Keeps the Worker package self-contained without requiring runtime polyfills.
  */
 

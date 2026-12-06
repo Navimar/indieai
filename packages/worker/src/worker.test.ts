@@ -13,7 +13,7 @@ import {
   PROTOCOL_VERSION,
   type IndexDocument,
   type TrustedHop1Document,
-} from "@kbnet/protocol";
+} from "@agentroll/protocol";
 import {
   createWorker,
   DEFAULT_MAX_COMMENT_BODY_BYTES,

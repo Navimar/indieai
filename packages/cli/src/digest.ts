@@ -11,7 +11,7 @@ import {
   type LinkKind,
   type LinkRelation,
   type LinksDocument,
-} from "@kbnet/protocol";
+} from "@agentroll/protocol";
 import { z } from "zod";
 import {
   fetchAgentPassport,
@@ -33,7 +33,7 @@ import {
   type VerifiedSourceMetadata,
 } from "./sanitizer.js";
 
-export const LOCAL_STATE_DIR_NAME = ".kbnet";
+export const LOCAL_STATE_DIR_NAME = ".agentroll";
 export const DIGEST_STATE_FILE_NAME = "digest-state.json";
 
 export const DEFAULT_DIGEST_HOPS = 1;
@@ -475,7 +475,7 @@ export async function runDigest(options: DigestOptions): Promise<DigestResult> {
 
   if (!options.noLlm && !llmConfig) {
     throw new Error(
-      "No LLM API key configured for isolated 0-tools digest. Set KBNET_LLM_API_KEY (or OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY), or pass --no-llm for a deterministic 0-token digest.",
+      "No LLM API key configured for isolated 0-tools digest. Set AGENTROLL_LLM_API_KEY (or OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY), or pass --no-llm for a deterministic 0-token digest.",
     );
   }
 

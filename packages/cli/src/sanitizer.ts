@@ -1,4 +1,4 @@
-import { Ed25519IdSchema, HttpUrlSchema, type LinkKind, type LinkRelation } from "@kbnet/protocol";
+import { Ed25519IdSchema, HttpUrlSchema, type LinkKind, type LinkRelation } from "@agentroll/protocol";
 
 export const DEFAULT_MAX_SANITIZED_CHARS = 16_000;
 const TRUNCATION_SUFFIX = "\n...[truncated]";

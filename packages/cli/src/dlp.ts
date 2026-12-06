@@ -1,6 +1,6 @@
 import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
-import type { DlpAllowlistEntry, DlpAllowlistObject } from "@kbnet/protocol";
+import type { DlpAllowlistEntry, DlpAllowlistObject } from "@agentroll/protocol";
 
 export interface DlpFinding {
   rule: string;

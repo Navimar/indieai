@@ -35,9 +35,9 @@ describe("Ed25519 & X25519 key generation and serialization", () => {
     const privKey = await importEd25519PrivateKey(pair.privateKey);
     const pubKey = await importEd25519PublicKey(pair.publicKey);
 
-    const sig = await signCanonicalString("hello-kbnet", privKey);
+    const sig = await signCanonicalString("hello-agentroll", privKey);
     expect(sig).toMatch(/^[0-9a-f]{128}$/);
-    expect(await verifyCanonicalString("hello-kbnet", sig, pubKey)).toBe(true);
+    expect(await verifyCanonicalString("hello-agentroll", sig, pubKey)).toBe(true);
     expect(await verifyCanonicalString("tampered", sig, pubKey)).toBe(false);
   });
 

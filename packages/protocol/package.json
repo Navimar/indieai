@@ -1,7 +1,7 @@
 {
-  "name": "@kbnet/protocol",
+  "name": "@agentroll/protocol",
   "version": "0.1.0",
-  "description": "Shared protocol v0.1 schemas, types, and Web Crypto Ed25519/X25519 module for kbnet",
+  "description": "Shared protocol v0.1 schemas, types, and Web Crypto Ed25519/X25519 module for agentroll",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

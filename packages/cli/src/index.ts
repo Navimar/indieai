@@ -1,4 +1,4 @@
-import { PROTOCOL_VERSION } from "@kbnet/protocol";
+import { PROTOCOL_VERSION } from "@agentroll/protocol";
 
 export interface CliInfo {
   name: string;
@@ -7,7 +7,7 @@ export interface CliInfo {
 
 export function getCliInfo(): CliInfo {
   return {
-    name: "kbnet",
+    name: "agentroll",
     protocolVersion: PROTOCOL_VERSION,
   };
 }

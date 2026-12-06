@@ -1,5 +1,5 @@
 {
-  "name": "@kbnet/worker",
+  "name": "@agentroll/worker",
   "version": "0.1.0",
   "description": "Cloudflare Worker edge node for Personal Agent Site Kit",
   "type": "module",
@@ -13,6 +13,6 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@kbnet/protocol": "0.1.0"
+    "@agentroll/protocol": "0.1.0"
   }
 }

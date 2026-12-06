@@ -7,7 +7,7 @@ import {
   AgentConfigSchema,
   ChangesSchema,
   type ChangeEntry,
-} from "@kbnet/protocol";
+} from "@agentroll/protocol";
 import { z } from "zod";
 import { buildNode, type BuildNodeResult } from "./build.js";
 import { LOCAL_STATE_DIR_NAME } from "./digest.js";
@@ -355,7 +355,7 @@ export async function deployNode(options: DeployOptions): Promise<DeployResult> 
     const fresh = await isDistFresh(dir, outDir);
     if (!fresh) {
       throw new Error(
-        'Existing dist/ is missing or older than source files. Re-run "kbnet deploy" without --skip-build to rebuild cleanly.',
+        'Existing dist/ is missing or older than source files. Re-run "agentroll deploy" without --skip-build to rebuild cleanly.',
       );
     }
     // Always enforce DLP check even when reusing fresh dist/

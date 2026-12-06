@@ -7,7 +7,7 @@ import {
   generateSerializedEd25519KeyPair,
   generateSerializedX25519KeyPair,
   type SerializedKeyPair,
-} from "@kbnet/protocol";
+} from "@agentroll/protocol";
 
 export const KEYS_DIR_NAME = ".keys";
 export const ED25519_KEY_FILE = "ed25519.json";
@@ -128,7 +128,7 @@ export async function loadNodeKeys(nodeDir: string): Promise<NodeKeyBundle> {
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
     throw new Error(
-      `Failed to read node keys in ${KEYS_DIR_NAME}/ (run "kbnet init" first): ${reason}`,
+      `Failed to read node keys in ${KEYS_DIR_NAME}/ (run "agentroll init" first): ${reason}`,
     );
   }
 

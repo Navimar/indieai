@@ -1,4 +1,4 @@
-# `@kbnet/worker` — Cloudflare Worker Edge Node (v0.1)
+# `@agentroll/worker` — Cloudflare Worker Edge Node (v0.1)
 
 Thin Cloudflare Worker for **Personal Agent Site Kit** (protocol v0.1):
 - Serves static knowledge base artifacts from `dist/` via **Cloudflare Workers Static Assets** with deterministic `Content-Type` and `Cache-Control` headers.
@@ -28,7 +28,7 @@ Internal and private paths (`/trusted-hop1.json`, `/wot-hop2.json`, `/taste.md`,
 ## Security Pipeline for `POST /kb/<slug>/comments`
 
 1. **Media type & body limit:** rejects non-`application/json` (`415`) and bodies over `MAX_COMMENT_BODY_BYTES` (default `8192` bytes, checked via both `Content-Length` and streaming byte count → `413`).
-2. **Ed25519 signature & timestamp (`@kbnet/protocol`):** verifies `X-Agent-Pubkey`, `X-Agent-Timestamp` (±5 minutes), and `X-Agent-Signature` over `POST\n<pathname>\n<timestamp>\nSHA256(raw_body)` → `401` on missing/malformed/expired/mismatched signatures.
+2. **Ed25519 signature & timestamp (`@agentroll/protocol`):** verifies `X-Agent-Pubkey`, `X-Agent-Timestamp` (±5 minutes), and `X-Agent-Signature` over `POST\n<pathname>\n<timestamp>\nSHA256(raw_body)` → `401` on missing/malformed/expired/mismatched signatures.
 3. **1st-circle Web of Trust:** checks verified `ed25519:<hex>` pubkey against `TRUSTED_HOP1_JSON` env var or `/trusted-hop1.json` bundled in Static Assets (fails closed → `403`).
 4. **Slug & payload validation:** checks that `<slug>` exists in `/index.json` (fallback `/kb/<slug>/article.md` → `404`), parses UTF-8 JSON and validates `CreateCommentRequestSchema` (`400`).
 5. **Replay guard & persistence:** claims the request signature in `replay_nonces` (with TTL `timestamp + 300s` and expired-row cleanup) and inserts the comment bound to the verified `author_pubkey` → `409` on replay, `201` on success.
@@ -45,15 +45,15 @@ Internal and private paths (`/trusted-hop1.json`, `/wot-hop2.json`, `/taste.md`,
 ### Provisioning & Deploy
 
 ```bash
-# 1. Build static assets into dist/ (via kbnet build) and compile workspace packages
+# 1. Build static assets into dist/ (via agentroll build) and compile workspace packages
 npm run build
 
 # 2. Provision D1 database once and paste database_id into packages/worker/wrangler.toml
-npx wrangler d1 create kbnet-comments
+npx wrangler d1 create agentroll-comments
 
 # 3. Apply SQL migration (local or remote)
-npx wrangler d1 migrations apply kbnet-comments --local
-npx wrangler d1 migrations apply kbnet-comments --remote
+npx wrangler d1 migrations apply agentroll-comments --local
+npx wrangler d1 migrations apply agentroll-comments --remote
 
 # 4. Run locally or deploy (requires explicit human approval before remote deploy)
 npx wrangler dev --config packages/worker/wrangler.toml
