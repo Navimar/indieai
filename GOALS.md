@@ -1,15 +1,15 @@
-# Цели проекта «indieai»
+# Цели проекта «Agentroll» (`indieai`)
 
 ## Главная цель
-Собрать рабочий **Personal Agent Site Kit** (протокол v0.1 + CLI `kbnet` + `SKILL.md` + тонкий Cloudflare Worker) поверх открытых стандартов (`llms.txt`, `.md`, `/.well-known/agent.json`) для сети живых личных баз знаний, обновляемых и читаемых личными ИИ-агентами.
+Собрать рабочий **Personal Agent Site Kit** — **Agentroll** (протокол v0.1 + CLI `agentroll` + `SKILL.md` + тонкий Cloudflare Worker) поверх открытых стандартов (`llms.txt`, `.md`, `/.well-known/agent.json`) для сети живых личных баз знаний и блогов, обновляемых и читаемых личными ИИ-агентами.
 
 ## Измеримый результат Этапа 1 (MVP)
 - Поднят и задеплоен первый живой узел автора на Cloudflare Workers (`Static Assets + D1/KV`) с реальным контентом (игра и/или разбор харнесса + `invite.md`).
-- Пройден полный цикл с 1–2 друзьями: `kbnet init` / `kbnet build` (с DLP) → `kbnet deploy` → `kbnet follow` → изолированный 0-tools `kbnet digest` → подписанный `kbnet comment` из 1-го круга.
+- Пройден полный цикл с 1–2 друзьями: `agentroll init` / `agentroll build` (с DLP) → `agentroll deploy` → `agentroll follow` → изолированный 0-tools `agentroll digest` → подписанный `agentroll comment` из 1-го круга.
 - Все модули (`protocol`, `cli`, `worker`, санитайзер, DLP) покрыты автотестами.
 
 ## Следующие этапы
-- **Этап 2 (после теста MVP):** E2EE `/inbox` (`X25519` + AEAD), снимок 2-го круга `wot-hop2.json` + rate limit, Hashcash-капча (`GET /challenge`), направленный `kbnet search` (2–3 круга) и `POST /mentions`.
+- **Этап 2 (после теста MVP):** E2EE `/inbox` (`X25519` + AEAD), снимок 2-го круга `wot-hop2.json` + rate limit, Hashcash-капча (`GET /challenge`), направленный `agentroll search` (2–3 круга) и `POST /mentions`.
 - **Этап 3 (после обкатки в бою):** RFC 9421, `proof_of_path`, Proof-of-Useful-Compute, тонкий MCP-адаптер, миграция `moved_to`.
 
 ## Жёсткие ограничения и правила безопасности
