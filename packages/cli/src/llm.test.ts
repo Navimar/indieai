@@ -140,11 +140,15 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
     expect(modelIdx).toBeGreaterThanOrEqual(0);
     expect(args[modelIdx + 1]).toBe("gemini-2.5-pro");
 
-    // Sanitized prompt delivered via stdin
-    expect(call.input.stdin).toContain(ISOLATED_SYSTEM_PROMPT);
-    expect(call.input.stdin).toContain("<taste_profile>");
-    expect(call.input.stdin).toContain("Agent harnesses and local CLI security");
-    expect(call.input.stdin).toContain("Released Agentroll v0.2");
+    // Sanitized prompt delivered as argument to -p at the end of args, with empty stdin
+    const promptIdx = args.indexOf("-p");
+    expect(promptIdx).toBe(args.length - 2);
+    const promptArg = args[promptIdx + 1]!;
+    expect(promptArg).toContain(ISOLATED_SYSTEM_PROMPT);
+    expect(promptArg).toContain("<taste_profile>");
+    expect(promptArg).toContain("Agent harnesses and local CLI security");
+    expect(promptArg).toContain("Released Agentroll v0.2");
+    expect(call.input.stdin).toBe("");
   });
 
   it("omits --model for agy when no model is explicitly specified and cleans up temp cwd on runner failure", async () => {

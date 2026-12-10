@@ -659,7 +659,6 @@ export function buildCliReaderInvocation(params: {
 
   if (cli === "agy") {
     const args: string[] = [
-      "-p",
       "--disable-slash-commands",
       "--sandbox",
       "--output-format",
@@ -672,10 +671,11 @@ export function buildCliReaderInvocation(params: {
     if (model) {
       args.push("--model", model);
     }
+    args.push("-p", `${ISOLATED_SYSTEM_PROMPT}\n\n${userPrompt}`);
     return {
       command: "agy",
       args,
-      stdin: `${ISOLATED_SYSTEM_PROMPT}\n\n${userPrompt}\n`,
+      stdin: "",
       env: childEnv,
     };
   }
