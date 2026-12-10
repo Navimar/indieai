@@ -580,6 +580,192 @@ function sanitizeHref(rawUrl: string): string {
   return "#";
 }
 
+export type InterfaceLang = "ru" | "en";
+
+export function detectInterfaceLang(params: {
+  passport: Pick<AgentPassport, "name" | "offers" | "asks">;
+  index: Pick<IndexDocument, "entries">;
+}): InterfaceLang {
+  const samples: string[] = [
+    params.passport.name,
+    ...params.passport.offers,
+    ...params.passport.asks,
+    ...params.index.entries.map((entry) => entry.title),
+  ];
+  const combined = samples.join(" ");
+  const cyrillicMatches = combined.match(/[а-яёА-ЯЁ]/g);
+  const latinMatches = combined.match(/[a-zA-Z]/g);
+  const cyrillicCount = cyrillicMatches ? cyrillicMatches.length : 0;
+  const latinCount = latinMatches ? latinMatches.length : 0;
+  return cyrillicCount > 0 && cyrillicCount >= latinCount ? "ru" : "en";
+}
+
+function formatShortAgentId(agentId: string): string {
+  const colonIdx = agentId.indexOf(":");
+  if (colonIdx !== -1) {
+    const prefix = agentId.slice(0, colonIdx);
+    const body = agentId.slice(colonIdx + 1);
+    if (body.length > 8) {
+      return `${prefix}:${body.slice(0, 8)}…`;
+    }
+    return agentId;
+  }
+  return agentId.length > 16 ? `${agentId.slice(0, 16)}…` : agentId;
+}
+
+function renderEscapedEmphasis(raw: string): string {
+  let out = escapeHtml(raw);
+  out = out.replace(/\*\*([^*\n]+?)\*\*/g, "<strong>$1</strong>");
+  out = out.replace(
+    /(^|[\s([{"'«])\*([^*\s\n](?:[^*\n]*?[^*\s\n])?)\*(?=$|[\s.,;:!?)\]}"'»])/g,
+    "$1<em>$2</em>",
+  );
+  return out;
+}
+
+function renderNonCodeInline(raw: string): string {
+  const linkRe = /\[([^\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)\)/g;
+  let result = "";
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = linkRe.exec(raw)) !== null) {
+    if (match.index > lastIndex) {
+      result += renderEscapedEmphasis(raw.slice(lastIndex, match.index));
+    }
+    const label = match[1] ?? "";
+    const href = sanitizeHref(match[2] ?? "");
+    const relAttr = /^https?:/i.test(href) ? ' rel="noopener noreferrer"' : "";
+    result += `<a href="${escapeHtml(href)}"${relAttr}>${renderEscapedEmphasis(label)}</a>`;
+    lastIndex = match.index + match[0].length;
+  }
+
+  if (lastIndex < raw.length) {
+    result += renderEscapedEmphasis(raw.slice(lastIndex));
+  }
+
+  return result;
+}
+
+/**
+ * Deterministic, XSS-safe inline Markdown renderer supporting `code`, **bold**,
+ * *italic*, and [label](url) links. All raw HTML is escaped before formatting.
+ */
+export function renderInlineMarkdown(raw: string): string {
+  const codeRe = /`([^`\n]+)`/g;
+  let result = "";
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = codeRe.exec(raw)) !== null) {
+    if (match.index > lastIndex) {
+      result += renderNonCodeInline(raw.slice(lastIndex, match.index));
+    }
+    result += `<code>${escapeHtml(match[1] ?? "")}</code>`;
+    lastIndex = match.index + match[0].length;
+  }
+
+  if (lastIndex < raw.length) {
+    result += renderNonCodeInline(raw.slice(lastIndex));
+  }
+
+  return result;
+}
+
+/**
+ * Deterministic, XSS-safe block Markdown renderer for short briefs, `now`,
+ * and invite previews. Converts bullet items (`- ...` / `* ...`) into `<ul><li>`
+ * and paragraphs into `<p>`.
+ */
+export function renderMarkdownFragment(raw: string): string {
+  const normalized = normalizeNewlines(raw).trim();
+  if (normalized.length === 0) return "";
+
+  let rawLines = normalized.split("\n").map((line) => line.trim());
+
+  // Handle single-line briefs where multiple `- ...` bullets were joined with spaces
+  if (rawLines.length === 1 && /^[-*]\s+/.test(rawLines[0] ?? "")) {
+    const single = rawLines[0] ?? "";
+    const splitItems = single.split(/(?<=[.!?…;)`"»])\s+-\s+/);
+    if (splitItems.length > 1) {
+      rawLines = splitItems.map((item, idx) =>
+        idx === 0 ? item : `- ${item.replace(/^[-*]\s+/, "")}`,
+      );
+    }
+  }
+
+  const htmlBlocks: string[] = [];
+  let listItems: string[] = [];
+  let paragraphLines: string[] = [];
+
+  const flushList = () => {
+    if (listItems.length > 0) {
+      htmlBlocks.push(
+        `<ul class="md-list">\n${listItems.map((item) => `        <li>${renderInlineMarkdown(item)}</li>`).join("\n")}\n      </ul>`,
+      );
+      listItems = [];
+    }
+  };
+
+  const flushParagraph = () => {
+    if (paragraphLines.length > 0) {
+      htmlBlocks.push(`<p>${renderInlineMarkdown(paragraphLines.join(" "))}</p>`);
+      paragraphLines = [];
+    }
+  };
+
+  for (const line of rawLines) {
+    if (line.length === 0) {
+      flushList();
+      flushParagraph();
+      continue;
+    }
+    const bulletMatch = /^[-*]\s+(.+)$/.exec(line);
+    if (bulletMatch) {
+      flushParagraph();
+      listItems.push(bulletMatch[1]!.trim());
+      continue;
+    }
+    flushList();
+    paragraphLines.push(line);
+  }
+
+  flushList();
+  flushParagraph();
+
+  return htmlBlocks.join("\n      ");
+}
+
+function extractNowPreviewMd(articleMd: string): string {
+  const lines = normalizeNewlines(articleMd).split("\n");
+  let foundHeading = false;
+  const blockLines: string[] = [];
+  let inBlock = false;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!foundHeading && /^#\s+/.test(trimmed)) {
+      foundHeading = true;
+      continue;
+    }
+    if (trimmed.length === 0) {
+      if (inBlock) break;
+      continue;
+    }
+    if (/^#{1,6}\s+/.test(trimmed)) {
+      if (inBlock) break;
+      continue;
+    }
+    if (!inBlock && isDateMetadataLine(trimmed)) {
+      continue;
+    }
+    inBlock = true;
+    blockLines.push(trimmed);
+  }
+
+  return blockLines.join("\n").trim();
+}
+
 function extractInvitePreview(inviteMd: string): { heading?: string; paragraphs: string[] } {
   const lines = normalizeNewlines(inviteMd).split("\n");
   let heading: string | undefined;
@@ -601,7 +787,7 @@ function extractInvitePreview(inviteMd: string): { heading?: string; paragraphs:
     }
     if (trimmed === "---" || /^#{1,6}\s+/.test(trimmed)) {
       flush();
-      if (paragraphs.length >= 2) break;
+      if (paragraphs.length >= 1) break;
       continue;
     }
     if (trimmed.length === 0) {
@@ -619,137 +805,283 @@ function extractInvitePreview(inviteMd: string): { heading?: string; paragraphs:
   };
 }
 
-function renderIndexHtml(params: {
+interface IndexUiCopy {
+  feedTitle: string;
+  feedHint: string;
+  promptText: (baseUrl: string) => string;
+  copyPrompt: string;
+  copyUrl: string;
+  copied: string;
+  readInvite: string;
+  overviewTitle: string;
+  nowTitle: string;
+  kbTitle: string;
+  kbEmpty: string;
+  offersTitle: string;
+  asksTitle: string;
+  endpointsSummary: string;
+  artifactsLabel: string;
+  agentIdLabel: string;
+  updatedLabel: string;
+  tokensLabel: (count: number) => string;
+  endpoints: {
+    passport: string;
+    llmsTxt: string;
+    index: string;
+    changes: (count: number) => string;
+    links: string;
+    llmsFullTxt: string;
+    invite: string;
+  };
+}
+
+const INDEX_UI_COPY: Record<InterfaceLang, IndexUiCopy> = {
+  ru: {
+    feedTitle: "// ПЕРЕДАЙ ЭТОТ УЗЕЛ СВОЕМУ АГЕНТУ",
+    feedHint: "Скопируй промпт и отправь своему ИИ-агенту (Claude, ChatGPT, Antigravity, Cursor и др.):",
+    promptText: (baseUrl) =>
+      `Изучи узел ${baseUrl} (начни с /llms.txt и /invite.md). Расскажи коротко, что там нового и полезного, и как мне подключиться или поднять свой такой же узел.`,
+    copyPrompt: "[ COPY PROMPT ]",
+    copyUrl: "[ COPY URL ]",
+    copied: "[ COPIED ]",
+    readInvite: "Открыть полную инструкцию /invite.md →",
+    overviewTitle: "// О ЧЁМ ЭТОТ УЗЕЛ",
+    nowTitle: "// СЕЙЧАС",
+    kbTitle: "// БАЗА ЗНАНИЙ",
+    kbEmpty: "Записей пока нет.",
+    offersTitle: "// ЧЕМ ПОМОГУ",
+    asksTitle: "// ЧТО ИЩУ",
+    endpointsSummary: "// ПРОТОКОЛ И ЭНДПОИНТЫ — API для агентов, JSON/Markdown и криптоключ",
+    artifactsLabel: "Артефакты:",
+    agentIdLabel: "Agent ID:",
+    updatedLabel: "Обновлено:",
+    tokensLabel: (count) => `~${count} tok`,
+    endpoints: {
+      passport: "Паспорт узла: идентификатор, ключи, эндпоинты, offers и asks",
+      llmsTxt: "Краткий Markdown-индекс для ИИ-агентов",
+      index: "Полный JSON-каталог с тегами, артефактами и оценкой токенов L2",
+      changes: (count) => `Инкрементальная лента изменений (${count})`,
+      links: "Граф рекомендаций и Web of Trust",
+      llmsFullTxt: "Полный дамп базы знаний в одном файле (L2)",
+      invite: "Обзор и руководство по подключению для людей и агентов",
+    },
+  },
+  en: {
+    feedTitle: "// FEED THIS NODE TO YOUR AGENT",
+    feedHint: "Copy the prompt below and send it to your AI agent (Claude, ChatGPT, Antigravity, Cursor, etc.):",
+    promptText: (baseUrl) =>
+      `Inspect the node ${baseUrl} (start with /llms.txt and /invite.md). Summarize what is new and useful there, and how I can connect or launch my own node.`,
+    copyPrompt: "[ COPY PROMPT ]",
+    copyUrl: "[ COPY URL ]",
+    copied: "[ COPIED ]",
+    readInvite: "Open full onboarding guide /invite.md →",
+    overviewTitle: "// OVERVIEW",
+    nowTitle: "// NOW",
+    kbTitle: "// KNOWLEDGE BASE",
+    kbEmpty: "No entries published yet.",
+    offersTitle: "// OFFERS",
+    asksTitle: "// ASKS",
+    endpointsSummary: "// PROTOCOL & ENDPOINTS — agent API, JSON/Markdown feeds & public key",
+    artifactsLabel: "Artifacts:",
+    agentIdLabel: "Agent ID:",
+    updatedLabel: "Updated:",
+    tokensLabel: (count) => `~${count} tok`,
+    endpoints: {
+      passport: "Machine-readable node identity, keys, endpoints, offers & asks",
+      llmsTxt: "Concise Markdown index for LLM agents",
+      index: "Full JSON catalog with tags, artifacts, and L2 token estimates",
+      changes: (count) => `Incremental changelog (${count} entries)`,
+      links: "Recommendations and Web of Trust links",
+      llmsFullTxt: "Complete knowledge base text in a single file (L2)",
+      invite: "Overview and onboarding guide for readers and agents",
+    },
+  },
+};
+
+export function renderIndexHtml(params: {
   passport: AgentPassport;
   index: IndexDocument;
   changes: ChangesDocument;
   hasInvite: boolean;
   inviteContent?: string;
+  nowPreviewMd?: string;
 }): string {
-  const { passport, index, changes, hasInvite, inviteContent } = params;
+  const { passport, index, changes, hasInvite, inviteContent, nowPreviewMd } = params;
+  const lang = detectInterfaceLang({ passport, index });
+  const ui = INDEX_UI_COPY[lang];
+  const shortId = formatShortAgentId(passport.id);
+  const dateOnly = passport.updated_at.slice(0, 10);
+  const promptText = ui.promptText(passport.base_url);
 
   const endpointItems: Array<{ label: string; href: string; desc: string }> = [
     {
-      label: "Agent Passport (/.well-known/agent.json)",
+      label: "/.well-known/agent.json",
       href: "/.well-known/agent.json",
-      desc: "Machine-readable node identity, keys, endpoints, offers & asks",
+      desc: ui.endpoints.passport,
     },
     {
-      label: `Agent Overview (${passport.endpoints.llms_txt})`,
+      label: passport.endpoints.llms_txt,
       href: passport.endpoints.llms_txt,
-      desc: "Concise Markdown index for LLM agents",
+      desc: ui.endpoints.llmsTxt,
     },
     {
-      label: `Structured Index (${passport.endpoints.index})`,
+      label: passport.endpoints.index,
       href: passport.endpoints.index,
-      desc: "Full JSON catalog with tags, artifacts, and L2 token estimates",
+      desc: ui.endpoints.index,
     },
     {
-      label: `Changes Feed (${passport.endpoints.changes})`,
+      label: passport.endpoints.changes,
       href: passport.endpoints.changes,
-      desc: `Incremental changelog (${changes.changes.length} entries)`,
+      desc: ui.endpoints.changes(changes.changes.length),
     },
     {
-      label: `Links Graph (${passport.endpoints.links})`,
+      label: passport.endpoints.links,
       href: passport.endpoints.links,
-      desc: "Recommendations and Web of Trust links",
+      desc: ui.endpoints.links,
     },
     {
-      label: `Full Dump (${passport.endpoints.llms_full_txt})`,
+      label: passport.endpoints.llms_full_txt,
       href: passport.endpoints.llms_full_txt,
-      desc: "Complete knowledge base text in a single file",
+      desc: ui.endpoints.llmsFullTxt,
     },
   ];
 
   if (hasInvite) {
     endpointItems.push({
-      label: "Invite (/invite.md)",
+      label: "/invite.md",
       href: "/invite.md",
-      desc: "Overview and onboarding guide for new readers and agents",
+      desc: ui.endpoints.invite,
     });
   }
 
-  let inviteSection = "";
+  let overviewSection = "";
   if (hasInvite && inviteContent) {
     const preview = extractInvitePreview(inviteContent);
     const headingHtml = preview.heading
-      ? `<h3>${escapeHtml(preview.heading)}</h3>\n`
+      ? `      <h3 class="overview-heading">${renderInlineMarkdown(preview.heading)}</h3>\n`
       : "";
     const paragraphsHtml = preview.paragraphs
-      .map((p) => `    <p>${escapeHtml(p)}</p>`)
+      .map((p) => `      ${renderMarkdownFragment(p)}`)
       .join("\n");
-    inviteSection = `
-  <section id="overview">
-    <h2>Overview</h2>
-    ${headingHtml}${paragraphsHtml}
-    <p><a href="/invite.md">Read full invite.md &rarr;</a></p>
-  </section>`;
+    overviewSection = `
+    <section id="overview" class="panel">
+      <div class="section-label">${escapeHtml(ui.overviewTitle)}</div>
+${headingHtml}${paragraphsHtml}
+      <div class="section-footer">
+        <a class="inline-link" href="/invite.md">${escapeHtml(ui.readInvite)}</a>
+      </div>
+    </section>`;
   }
 
-  const kbItemsHtml =
-    index.entries.length === 0
-      ? "    <li><em>No entries published yet.</em></li>"
-      : index.entries
+  const nowEntry = index.entries.find((entry) => entry.slug === "now");
+  const kbEntries = index.entries.filter((entry) => entry.slug !== "now");
+
+  let nowSection = "";
+  if (nowEntry) {
+    const nowSource = nowPreviewMd && nowPreviewMd.length > 0 ? nowPreviewMd : nowEntry.brief;
+    const nowBodyHtml = renderMarkdownFragment(nowSource);
+    nowSection = `
+    <section id="now" class="panel panel-now">
+      <div class="section-head">
+        <div class="section-label">${escapeHtml(ui.nowTitle)}</div>
+        <a class="badge badge-muted" href="${escapeHtml(sanitizeHref(nowEntry.l1_url))}">article.md</a>
+      </div>
+      <h2 class="entry-heading"><a href="${escapeHtml(sanitizeHref(nowEntry.l1_url))}">${escapeHtml(nowEntry.title)}</a></h2>
+      <div class="md-body">
+        ${nowBodyHtml}
+      </div>
+    </section>`;
+  }
+
+  const kbCardsHtml =
+    kbEntries.length === 0
+      ? `      <div class="empty-state">${escapeHtml(ui.kbEmpty)}</div>`
+      : kbEntries
           .map((entry) => {
+            const typeBadge = `<span class="badge badge-type">${escapeHtml(entry.type)}</span>`;
+            const l2Badge = entry.l2_url
+              ? `<a class="badge badge-l2" href="${escapeHtml(sanitizeHref(entry.l2_url))}">full.md${
+                  entry.l2_tokens_approx !== undefined
+                    ? ` &middot; ${escapeHtml(ui.tokensLabel(entry.l2_tokens_approx))}`
+                    : ""
+                }</a>`
+              : "";
             const tagsHtml =
               entry.tags.length > 0
-                ? ` <span class="meta">[${escapeHtml(entry.tags.join(", "))}]</span>`
+                ? `\n        <div class="tag-row">${entry.tags
+                    .map((tag) => `<span class="tag">#${escapeHtml(tag)}</span>`)
+                    .join("")}</div>`
                 : "";
-            const l2Html = entry.l2_url
-              ? ` &middot; <a href="${escapeHtml(sanitizeHref(entry.l2_url))}">full.md</a>${
-                  entry.l2_tokens_approx !== undefined
-                    ? ` <span class="meta">(~${entry.l2_tokens_approx} tokens)</span>`
-                    : ""
-                }`
-              : "";
             const artifactsHtml =
               entry.artifacts.length > 0
-                ? `<div class="sub">Artifacts: ${entry.artifacts
+                ? `\n        <div class="artifacts-row"><span class="artifacts-label">${escapeHtml(ui.artifactsLabel)}</span> ${entry.artifacts
                     .map(
                       (art) =>
-                        `<a href="${escapeHtml(sanitizeHref(art.url))}">${escapeHtml(art.kind)}: ${escapeHtml(art.label)}</a>`,
+                        `<a class="artifact-link" href="${escapeHtml(sanitizeHref(art.url))}"><span class="artifact-kind">${escapeHtml(art.kind)}</span> ${escapeHtml(art.label)}</a>`,
                     )
-                    .join(", ")}</div>`
+                    .join(" ")}</div>`
                 : "";
-            return `    <li>
-      <a href="${escapeHtml(sanitizeHref(entry.l1_url))}"><strong>${escapeHtml(entry.title)}</strong></a>
-      <span class="meta">(<code>${escapeHtml(entry.slug)}</code>, ${escapeHtml(entry.type)})</span>${tagsHtml}${l2Html}
-      <div class="brief">${escapeHtml(entry.brief)}</div>${artifactsHtml}
-    </li>`;
+            const briefHtml = renderMarkdownFragment(entry.brief);
+
+            return `      <article class="kb-card">
+        <div class="kb-card-head">
+          <a class="kb-title" href="${escapeHtml(sanitizeHref(entry.l1_url))}">${escapeHtml(entry.title)}</a>
+          <div class="kb-badges">${typeBadge}${l2Badge}</div>
+        </div>
+        <div class="kb-brief md-body">${briefHtml}</div>${tagsHtml}${artifactsHtml}
+      </article>`;
           })
           .join("\n");
 
-  const offersSection =
-    passport.offers.length > 0
+  const kbSection =
+    kbEntries.length > 0 || !nowEntry
       ? `
-  <section id="offers">
-    <h2>Offers</h2>
-    <ul>
-${passport.offers.map((o) => `      <li>${escapeHtml(o)}</li>`).join("\n")}
-    </ul>
-  </section>`
+    <section id="knowledge-base" class="panel">
+      <div class="section-label">${escapeHtml(ui.kbTitle)}</div>
+      <div class="kb-grid">
+${kbCardsHtml}
+      </div>
+    </section>`
       : "";
 
-  const asksSection =
+  const offersBlock =
+    passport.offers.length > 0
+      ? `      <section id="offers" class="panel">
+        <div class="section-label">${escapeHtml(ui.offersTitle)}</div>
+        <ul class="md-list">
+${passport.offers.map((o) => `          <li>${renderInlineMarkdown(o)}</li>`).join("\n")}
+        </ul>
+      </section>`
+      : "";
+
+  const asksBlock =
     passport.asks.length > 0
-      ? `
-  <section id="asks">
-    <h2>Asks</h2>
-    <ul>
-${passport.asks.map((a) => `      <li>${escapeHtml(a)}</li>`).join("\n")}
-    </ul>
-  </section>`
+      ? `      <section id="asks" class="panel">
+        <div class="section-label">${escapeHtml(ui.asksTitle)}</div>
+        <ul class="md-list">
+${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join("\n")}
+        </ul>
+      </section>`
+      : "";
+
+  const offersAsksSection =
+    offersBlock || asksBlock
+      ? `\n    <div class="${offersBlock && asksBlock ? "two-col" : "one-col"}">\n${[offersBlock, asksBlock].filter(Boolean).join("\n")}\n    </div>`
       : "";
 
   const endpointsHtml = endpointItems
     .map(
       (item) =>
-        `      <li><a href="${escapeHtml(sanitizeHref(item.href))}">${escapeHtml(item.label)}</a> &mdash; ${escapeHtml(item.desc)}</li>`,
+        `          <li><a class="ep-link" href="${escapeHtml(sanitizeHref(item.href))}"><code>${escapeHtml(item.label)}</code></a> <span class="ep-desc">${escapeHtml(item.desc)}</span></li>`,
     )
     .join("\n");
 
+  const inviteActionLink = hasInvite
+    ? `\n        <a class="inline-link invite-cta" href="/invite.md">${escapeHtml(ui.readInvite)}</a>`
+    : "";
+
   return `<!doctype html>
-<html lang="en">
+<html lang="${lang}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -757,36 +1089,469 @@ ${passport.asks.map((a) => `      <li>${escapeHtml(a)}</li>`).join("\n")}
   <link rel="alternate" type="text/markdown" href="${escapeHtml(sanitizeHref(passport.endpoints.llms_txt))}">
   <link rel="alternate" type="application/json" href="/.well-known/agent.json">
   <style>
-    :root { color-scheme: light dark; }
-    body { font-family: system-ui, -apple-system, sans-serif; line-height: 1.6; max-width: 780px; margin: 2rem auto; padding: 0 1rem; }
-    header { border-bottom: 1px solid color-mix(in srgb, currentColor 20%, transparent); padding-bottom: 1rem; margin-bottom: 1.5rem; }
-    h1 { margin: 0 0 0.25rem; }
-    h2 { margin-top: 1.75rem; }
-    ul { padding-left: 1.25rem; }
-    li { margin-bottom: 0.6rem; }
-    .meta { opacity: 0.75; font-size: 0.9em; }
-    .brief, .sub { margin-top: 0.2rem; font-size: 0.95em; }
-    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; }
+    :root {
+      color-scheme: dark;
+      --bg: #07090d;
+      --panel: #0d121c;
+      --panel-deep: #090d14;
+      --border: #1c2738;
+      --border-glow: rgba(0, 240, 255, 0.28);
+      --text: #dce6f4;
+      --text-muted: #8495ac;
+      --cyan: #00f0ff;
+      --lime: #39ff14;
+      --pink: #ff2a6d;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); }
+    body {
+      font-family: var(--font-mono);
+      font-size: 14px;
+      line-height: 1.65;
+      min-height: 100vh;
+      background-color: var(--bg);
+      background-image:
+        linear-gradient(rgba(0, 240, 255, 0.03) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(0, 240, 255, 0.03) 1px, transparent 1px),
+        repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.014) 0px, rgba(255, 255, 255, 0.014) 1px, transparent 1px, transparent 3px);
+      background-size: 32px 32px, 32px 32px, 100% 3px;
+    }
+    a { color: var(--cyan); text-decoration: none; transition: color 120ms ease, border-color 120ms ease; }
+    a:hover { color: #8ff8ff; text-decoration: underline; text-underline-offset: 3px; }
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.92em;
+      background: rgba(0, 240, 255, 0.07);
+      border: 1px solid rgba(0, 240, 255, 0.16);
+      border-radius: 3px;
+      padding: 0.08em 0.36em;
+      color: #b7f7ff;
+      word-break: break-word;
+    }
+    .shell {
+      max-width: 860px;
+      margin: 0 auto;
+      padding: 1.25rem 1.25rem 3rem;
+      display: flex;
+      flex-direction: column;
+      gap: 1.1rem;
+    }
+    .status-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem 0.75rem;
+      padding: 0.55rem 0.9rem;
+      background: var(--panel-deep);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--lime);
+      border-radius: 4px;
+      font-size: 12px;
+      letter-spacing: 0.03em;
+      color: var(--text-muted);
+    }
+    .status-online {
+      color: var(--lime);
+      font-weight: 700;
+      text-shadow: 0 0 8px rgba(57, 255, 20, 0.45);
+      white-space: nowrap;
+    }
+    .status-sep { color: #36475f; }
+    .status-item { color: var(--text); }
+    .hero {
+      padding: 1.25rem 1.35rem;
+      background: linear-gradient(180deg, rgba(0, 240, 255, 0.05), rgba(13, 18, 28, 0.96));
+      border: 1px solid var(--border-glow);
+      border-radius: 6px;
+      box-shadow: 0 0 24px rgba(0, 240, 255, 0.05);
+    }
+    .hero h1 {
+      margin: 0;
+      font-size: clamp(1.5rem, 3.2vw, 2.05rem);
+      line-height: 1.2;
+      letter-spacing: -0.01em;
+      color: #f2f7ff;
+    }
+    .hero-url {
+      margin-top: 0.45rem;
+      font-size: 13px;
+      color: var(--text-muted);
+      word-break: break-all;
+    }
+    .hero-url .prompt-caret { color: var(--pink); margin-right: 0.35rem; }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 1.15rem 1.25rem;
+    }
+    .panel-connect {
+      border-color: var(--border-glow);
+      box-shadow: inset 0 1px 0 rgba(0, 240, 255, 0.14);
+    }
+    .panel-now { border-left: 3px solid var(--cyan); }
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin-bottom: 0.6rem;
+    }
+    .section-label {
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      color: var(--pink);
+      margin-bottom: 0.65rem;
+    }
+    .section-head .section-label { margin-bottom: 0; }
+    .hint {
+      margin: 0 0 0.7rem;
+      color: var(--text-muted);
+      font-size: 13px;
+    }
+    .prompt-box {
+      margin: 0;
+      padding: 0.9rem 1rem;
+      background: var(--panel-deep);
+      border: 1px solid rgba(0, 240, 255, 0.22);
+      border-radius: 4px;
+      color: #eaf6ff;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.6rem;
+      margin-top: 0.85rem;
+    }
+    .btn {
+      appearance: none;
+      cursor: pointer;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      padding: 0.5rem 0.85rem;
+      border-radius: 4px;
+      border: 1px solid var(--border-glow);
+      background: rgba(0, 240, 255, 0.08);
+      color: var(--cyan);
+      transition: background 120ms ease, border-color 120ms ease, color 120ms ease, transform 80ms ease;
+    }
+    .btn:hover { background: rgba(0, 240, 255, 0.16); border-color: var(--cyan); }
+    .btn:active { transform: translateY(1px); }
+    .btn-primary {
+      background: rgba(0, 240, 255, 0.16);
+      border-color: var(--cyan);
+      color: #ecfeff;
+      box-shadow: 0 0 12px rgba(0, 240, 255, 0.15);
+    }
+    .btn.is-copied {
+      border-color: var(--lime);
+      background: rgba(57, 255, 20, 0.14);
+      color: var(--lime);
+      box-shadow: 0 0 12px rgba(57, 255, 20, 0.22);
+    }
+    .inline-link { font-size: 13px; }
+    .invite-cta { margin-left: auto; }
+    .overview-heading {
+      margin: 0 0 0.55rem;
+      font-size: 1.05rem;
+      color: #f0f6ff;
+    }
+    .entry-heading {
+      margin: 0 0 0.6rem;
+      font-size: 1.05rem;
+    }
+    .entry-heading a { color: #f0f6ff; }
+    .entry-heading a:hover { color: var(--cyan); }
+    .md-body p, .panel > p { margin: 0 0 0.65rem; }
+    .md-body p:last-child, .panel > p:last-child { margin-bottom: 0; }
+    .md-list {
+      margin: 0;
+      padding-left: 1.25rem;
+      list-style: none;
+    }
+    .md-list li {
+      position: relative;
+      margin-bottom: 0.45rem;
+    }
+    .md-list li:last-child { margin-bottom: 0; }
+    .md-list li::before {
+      content: "▸";
+      position: absolute;
+      left: -1.1rem;
+      color: var(--cyan);
+    }
+    .section-footer { margin-top: 0.8rem; }
+    .kb-grid {
+      display: flex;
+      flex-direction: column;
+      gap: 0.85rem;
+    }
+    .kb-card {
+      padding: 0.95rem 1.05rem;
+      background: var(--panel-deep);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      transition: border-color 140ms ease;
+    }
+    .kb-card:hover { border-color: var(--border-glow); }
+    .kb-card-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 0.45rem 0.75rem;
+      margin-bottom: 0.5rem;
+    }
+    .kb-title {
+      font-size: 1rem;
+      font-weight: 700;
+      color: #f0f6ff;
+    }
+    .kb-title:hover { color: var(--cyan); }
+    .kb-badges {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.4rem;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      font-size: 11px;
+      line-height: 1.2;
+      padding: 0.2rem 0.5rem;
+      border-radius: 3px;
+      border: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    .badge-type {
+      color: var(--pink);
+      border-color: rgba(255, 42, 109, 0.35);
+      background: rgba(255, 42, 109, 0.08);
+    }
+    .badge-l2 {
+      color: var(--cyan);
+      border-color: rgba(0, 240, 255, 0.25);
+      background: rgba(0, 240, 255, 0.06);
+    }
+    .badge-l2:hover {
+      border-color: var(--cyan);
+      text-decoration: none;
+    }
+    .badge-muted {
+      color: var(--text-muted);
+      border-color: var(--border);
+      background: var(--panel-deep);
+    }
+    .kb-brief { color: var(--text); font-size: 13.5px; }
+    .tag-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.4rem;
+      margin-top: 0.7rem;
+    }
+    .tag {
+      font-size: 11px;
+      padding: 0.14rem 0.48rem;
+      border-radius: 999px;
+      color: #8af7ff;
+      background: rgba(0, 240, 255, 0.07);
+      border: 1px solid rgba(0, 240, 255, 0.22);
+    }
+    .artifacts-row {
+      margin-top: 0.7rem;
+      padding-top: 0.6rem;
+      border-top: 1px dashed var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.4rem 0.6rem;
+      font-size: 12px;
+    }
+    .artifacts-label { color: var(--text-muted); }
+    .artifact-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.3rem;
+      padding: 0.14rem 0.45rem;
+      border-radius: 3px;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+    .artifact-link:hover { border-color: var(--cyan); color: var(--cyan); text-decoration: none; }
+    .artifact-kind {
+      color: var(--pink);
+      font-size: 11px;
+      text-transform: uppercase;
+    }
+    .two-col {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1.1rem;
+    }
+    .empty-state { color: var(--text-muted); font-style: italic; }
+    footer.protocol-footer { margin-top: 0.25rem; }
+    details.endpoints-details {
+      background: var(--panel-deep);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 0.8rem 1.1rem;
+    }
+    details.endpoints-details summary {
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+      list-style: none;
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    details.endpoints-details summary::-webkit-details-marker { display: none; }
+    details.endpoints-details summary::before {
+      content: "[+]";
+      color: var(--cyan);
+      font-weight: 700;
+    }
+    details.endpoints-details[open] summary::before { content: "[-]"; color: var(--pink); }
+    details.endpoints-details summary:hover { color: var(--text); }
+    .endpoints-body {
+      margin-top: 0.9rem;
+      padding-top: 0.85rem;
+      border-top: 1px solid var(--border);
+    }
+    .ep-list {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+    }
+    .ep-list li {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 0.35rem 0.65rem;
+      font-size: 12.5px;
+    }
+    .ep-desc { color: var(--text-muted); }
+    .node-meta {
+      margin-top: 0.9rem;
+      padding-top: 0.75rem;
+      border-top: 1px dashed var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    @media (max-width: 640px) {
+      .shell { padding: 0.85rem 0.8rem 2.25rem; gap: 0.9rem; }
+      .panel, .hero { padding: 0.95rem 1rem; }
+      .two-col { grid-template-columns: 1fr; }
+      .invite-cta { margin-left: 0; width: 100%; }
+      .kb-card-head { flex-direction: column; align-items: flex-start; }
+    }
   </style>
 </head>
 <body>
-  <header>
-    <h1>${escapeHtml(passport.name)}</h1>
-    <div class="meta">@${escapeHtml(passport.handle)} &middot; Agentroll v${escapeHtml(passport.protocol_version)} &middot; Updated ${escapeHtml(passport.updated_at)}</div>
-    <div class="meta"><code>${escapeHtml(passport.id)}</code></div>
-  </header>${inviteSection}
-  <section id="knowledge-base">
-    <h2>Knowledge Base</h2>
-    <ul>
-${kbItemsHtml}
-    </ul>
-  </section>
-  <section id="endpoints">
-    <h2>Node Endpoints</h2>
-    <ul>
+  <div class="shell">
+    <div class="status-bar" role="status">
+      <span class="status-online">[● ONLINE]</span>
+      <span class="status-item">AGENTROLL v${escapeHtml(passport.protocol_version)}</span>
+      <span class="status-sep">//</span>
+      <span class="status-item">@${escapeHtml(passport.handle)}</span>
+      <span class="status-sep">//</span>
+      <span class="status-item">${escapeHtml(shortId)}</span>
+      <span class="status-sep">//</span>
+      <span class="status-item">${escapeHtml(dateOnly)}</span>
+    </div>
+
+    <header class="hero">
+      <h1>${escapeHtml(passport.name)}</h1>
+      <div class="hero-url"><span class="prompt-caret">&gt;</span><a href="${escapeHtml(sanitizeHref(passport.base_url))}">${escapeHtml(passport.base_url)}</a></div>
+    </header>
+
+    <section id="agent-connect" class="panel panel-connect">
+      <div class="section-label">${escapeHtml(ui.feedTitle)}</div>
+      <p class="hint">${escapeHtml(ui.feedHint)}</p>
+      <pre id="agent-prompt" class="prompt-box">${escapeHtml(promptText)}</pre>
+      <div class="actions">
+        <button type="button" class="btn btn-primary" data-copy-target="agent-prompt" data-label="${escapeHtml(ui.copyPrompt)}" data-copied="${escapeHtml(ui.copied)}">${escapeHtml(ui.copyPrompt)}</button>
+        <button type="button" class="btn" data-copy-text="${escapeHtml(passport.base_url)}" data-label="${escapeHtml(ui.copyUrl)}" data-copied="${escapeHtml(ui.copied)}">${escapeHtml(ui.copyUrl)}</button>${inviteActionLink}
+      </div>
+    </section>${overviewSection}${nowSection}${kbSection}${offersAsksSection}
+
+    <footer class="protocol-footer">
+      <details id="endpoints" class="endpoints-details">
+        <summary>${escapeHtml(ui.endpointsSummary)}</summary>
+        <div class="endpoints-body">
+          <ul class="ep-list">
 ${endpointsHtml}
-    </ul>
-  </section>${offersSection}${asksSection}
+          </ul>
+          <div class="node-meta">
+            <div>${escapeHtml(ui.agentIdLabel)} <code>${escapeHtml(passport.id)}</code></div>
+            <div>${escapeHtml(ui.updatedLabel)} <code>${escapeHtml(passport.updated_at)}</code></div>
+          </div>
+        </div>
+      </details>
+    </footer>
+  </div>
+  <script>
+    (function () {
+      function fallbackCopy(text) {
+        var ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        var ok = false;
+        try { ok = document.execCommand("copy"); } catch (_) { ok = false; }
+        document.body.removeChild(ta);
+        return ok;
+      }
+      function copyText(text) {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          return navigator.clipboard.writeText(text).then(function () { return true; }, function () { return fallbackCopy(text); });
+        }
+        return Promise.resolve(fallbackCopy(text));
+      }
+      document.addEventListener("click", function (ev) {
+        var btn = ev.target && ev.target.closest ? ev.target.closest("button[data-copy-target], button[data-copy-text]") : null;
+        if (!btn) return;
+        var targetId = btn.getAttribute("data-copy-target");
+        var text = targetId ? (document.getElementById(targetId) || {}).textContent || "" : btn.getAttribute("data-copy-text") || "";
+        if (!text) return;
+        var origLabel = btn.getAttribute("data-label") || btn.textContent;
+        var copiedLabel = btn.getAttribute("data-copied") || "[ COPIED ]";
+        copyText(text).then(function (ok) {
+          if (!ok) return;
+          btn.textContent = copiedLabel;
+          btn.classList.add("is-copied");
+          window.clearTimeout(btn._copyTimer);
+          btn._copyTimer = window.setTimeout(function () {
+            btn.textContent = origLabel;
+            btn.classList.remove("is-copied");
+          }, 1800);
+        });
+      });
+    })();
+  </script>
 </body>
 </html>
 `;
@@ -979,12 +1744,19 @@ export async function buildNode(options: BuildNodeOptions): Promise<BuildNodeRes
     entries: indexPairs,
   });
 
+  const nowPair = indexPairs.find((pair) => pair.indexEntry.slug === "now");
+  const nowPreviewMd =
+    nowPair && nowPair.discovered.isTopLevelNow
+      ? extractNowPreviewMd(nowPair.discovered.articleMd)
+      : undefined;
+
   const indexHtml = renderIndexHtml({
     passport,
     index: indexDoc,
     changes: changesDoc,
     hasInvite,
     ...(inviteContent !== undefined ? { inviteContent } : {}),
+    ...(nowPreviewMd !== undefined ? { nowPreviewMd } : {}),
   });
 
   // 9. Cleanly recreate outDir and write all artifacts deterministically

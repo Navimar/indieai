@@ -19,7 +19,13 @@ import {
   serializeChangelogEntry,
 } from "@agentroll/protocol";
 import { afterEach, describe, expect, it } from "vitest";
-import { buildNode, extractMarkdownHeadingAndBrief } from "./build.js";
+import {
+  buildNode,
+  detectInterfaceLang,
+  extractMarkdownHeadingAndBrief,
+  renderInlineMarkdown,
+  renderMarkdownFragment,
+} from "./build.js";
 import { runCli } from "./cli.js";
 import { DlpViolationError } from "./dlp.js";
 import { initNode } from "./init.js";
@@ -613,7 +619,7 @@ describe("agentroll init and build e2e", () => {
     expect(nowEntry2?.updated_at).toBe(build2.buildTimestamp);
   });
 
-  it("generates a deterministic, HTML-escaped dist/index.html landing page with node links", async () => {
+  it("generates a deterministic, HTML-escaped cyberpunk dist/index.html landing page with node links", async () => {
     const dir = await makeTempDir();
     await initNode({
       dir,
@@ -624,17 +630,182 @@ describe("agentroll init and build e2e", () => {
       now: new Date("2026-12-06T12:00:00.000Z"),
     });
 
-    const buildRes = await buildNode({ dir });
-    expect(buildRes.filesWritten).toContain("index.html");
-
+    const buildRes1 = await buildNode({ dir, timestamp: "2026-12-06T12:00:00.000Z" });
+    expect(buildRes1.filesWritten).toContain("index.html");
     const html = await readFile(path.join(dir, "dist/index.html"), "utf8");
+
+    const buildRes2 = await buildNode({ dir, timestamp: "2026-12-06T12:00:00.000Z" });
+    const html2 = await readFile(path.join(dir, "dist/index.html"), "utf8");
+    expect(buildRes2.filesWritten).toContain("index.html");
+    expect(html2).toBe(html);
+
+    // Language auto-detection (English) & alternate protocol links in <head>
     expect(html).toContain("<!doctype html>");
+    expect(html).toContain('<html lang="en">');
+    expect(html).toContain('<link rel="alternate" type="text/markdown" href="/llms.txt">');
+    expect(html).toContain('<link rel="alternate" type="application/json" href="/.well-known/agent.json">');
+
+    // Cyberpunk styling & zero external CDN/fonts
+    expect(html).toContain("#07090d");
+    expect(html).toContain("#0d121c");
+    expect(html).toContain("#00f0ff");
+    expect(html).toContain("#39ff14");
+    expect(html).toContain("#ff2a6d");
+    expect(html).toContain("[● ONLINE]");
+    expect(html).not.toContain("fonts.googleapis.com");
+
+    // Escaped name & no raw HTML injection
     expect(html).toContain("Alice &lt;Builder&gt; &amp; Co");
     expect(html).not.toContain("<Builder>");
+
+    // Interactive prompt block & copy buttons
+    expect(html).toContain("// FEED THIS NODE TO YOUR AGENT");
+    expect(html).toContain('id="agent-prompt"');
+    expect(html).toContain("https://alice.workers.dev");
+    expect(html).toContain("[ COPY PROMPT ]");
+    expect(html).toContain("[ COPY URL ]");
+    expect(html).toContain("[ COPIED ]");
+
+    // Collapsed <details> with all protocol endpoints & full ed25519 ID (not in header)
+    expect(html).toContain('<details id="endpoints" class="endpoints-details">');
+    expect(html).not.toContain('<details id="endpoints" class="endpoints-details" open');
     expect(html).toContain('href="/.well-known/agent.json"');
     expect(html).toContain('href="/llms.txt"');
+    expect(html).toContain('href="/index.json"');
+    expect(html).toContain('href="/changes.json"');
+    expect(html).toContain('href="/links.json"');
+    expect(html).toContain('href="/llms-full.txt"');
     expect(html).toContain('href="/invite.md"');
     expect(html).toContain('href="/kb/now/article.md"');
     expect(html).toContain('href="/kb/projects/example/article.md"');
+
+    // Full 64-hex key should only appear in footer <details>, not in status bar/header
+    const passport = AgentPassportSchema.parse(
+      JSON.parse(await readFile(path.join(dir, "dist/.well-known/agent.json"), "utf8")),
+    );
+    const headerSlice = html.slice(0, html.indexOf("</header>"));
+    expect(headerSlice).not.toContain(passport.id);
+    expect(headerSlice).toContain(`${passport.id.slice(0, 16)}…`);
+    expect(html.slice(html.indexOf("<details"))).toContain(passport.id);
+
+    // No noisy (now, now) [now] metadata
+    expect(html).not.toContain("(now, now)");
+    expect(html).not.toContain("[now]");
+    expect(html).toContain("full.md");
+    expect(html).toContain("tok</a>");
+  });
+
+  it("auto-detects Russian UI, renders clean Markdown lists/inline formatting, and blocks XSS in index.html", async () => {
+    const dir = await makeTempDir();
+    await initNode({
+      dir,
+      name: "Игорь",
+      handle: "igor",
+      baseUrl: "https://igor.workers.dev",
+      noGit: true,
+      now: new Date("2026-12-10T10:00:00.000Z"),
+    });
+
+    // Update config with Cyrillic offers/asks & XSS payload
+    const cfgPath = path.join(dir, "agent.config.json");
+    const cfg = JSON.parse(await readFile(cfgPath, "utf8"));
+    cfg.offers = ["Настройка **агентских** харнессов и `CLI`"];
+    cfg.asks = ["Тестирование MVP и <script>alert(1)</script>"];
+    await writeFile(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`, "utf8");
+
+    // Write Russian kb/now.md with bullet list, bold, inline code, and malicious link
+    await writeFile(
+      path.join(dir, "kb", "now.md"),
+      [
+        "# Сейчас (Now)",
+        "",
+        "Обновлено: 2026-12-10.",
+        "",
+        "## Актуальный фокус",
+        "- Первый живой узел **Agentroll** на `Cloudflare Workers`.",
+        "- Ссылка на [документацию](/llms.txt) и [злой скрипт](javascript:alert(1)).",
+        "- Тест XSS: **<img src=x onerror=alert(1)>**",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    // Write Russian invite.md with inline markdown
+    await writeFile(
+      path.join(dir, "invite.md"),
+      [
+        "# Живые личные базы знаний",
+        "",
+        "Работает поверх **открытых стандартов** (`llms.txt`, `.md`).",
+        "",
+        "---",
+        "",
+        "## Подробности",
+        "Скрытый раздел.",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    await buildNode({ dir, timestamp: "2026-12-10T10:00:00.000Z" });
+    const html = await readFile(path.join(dir, "dist/index.html"), "utf8");
+
+    // Russian interface auto-detection
+    expect(html).toContain('<html lang="ru">');
+    expect(html).toContain("// ПЕРЕДАЙ ЭТОТ УЗЕЛ СВОЕМУ АГЕНТУ");
+    expect(html).toContain("// СЕЙЧАС");
+    expect(html).toContain("// БАЗА ЗНАНИЙ");
+    expect(html).toContain("// ЧЕМ ПОМОГУ");
+    expect(html).toContain("// ЧТО ИЩУ");
+    expect(html).toContain("// ПРОТОКОЛ И ЭНДПОИНТЫ");
+    expect(html).toContain("Изучи узел https://igor.workers.dev");
+
+    // Clean Markdown rendering (no raw ** and bullets converted to <ul><li>)
+    expect(html).not.toContain("**Agentroll**");
+    expect(html).not.toContain("**открытых стандартов**");
+    expect(html).toContain("<strong>Agentroll</strong>");
+    expect(html).toContain("<code>Cloudflare Workers</code>");
+    expect(html).toContain("<strong>открытых стандартов</strong>");
+    expect(html).toContain('<ul class="md-list">');
+    expect(html).toContain("<li>Первый живой узел <strong>Agentroll</strong>");
+    expect(html).toContain('<a href="/llms.txt">документацию</a>');
+
+    // Strict XSS escaping & URL sanitization
+    expect(html).not.toContain("<script>alert(1)</script>");
+    expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(html).not.toContain("<img src=x");
+    expect(html).toContain("<strong>&lt;img src=x onerror=alert(1)&gt;</strong>");
+    expect(html).not.toContain("javascript:alert(1)");
+    expect(html).toContain('<a href="#">злой скрипт</a>');
+  });
+
+  it("renders inline and block markdown helpers safely and detects interface language accurately", () => {
+    expect(renderInlineMarkdown("Use **bold** and `<b>code</b>`")).toBe(
+      "Use <strong>bold</strong> and <code>&lt;b&gt;code&lt;/b&gt;</code>",
+    );
+    expect(renderInlineMarkdown("[Safe](https://example.com) and [Bad](javascript:void(0))")).toBe(
+      '<a href="https://example.com" rel="noopener noreferrer">Safe</a> and <a href="#">Bad</a>',
+    );
+
+    // Glued single-line bullets are split into <ul><li>
+    const glued = renderMarkdownFragment(
+      "- Первый пункт **важно**. - Второй пункт `ok`.",
+    );
+    expect(glued).toContain('<ul class="md-list">');
+    expect(glued).toContain("<li>Первый пункт <strong>важно</strong>.</li>");
+    expect(glued).toContain("<li>Второй пункт <code>ok</code>.</li>");
+
+    expect(
+      detectInterfaceLang({
+        passport: { name: "Игорь", offers: [], asks: [] },
+        index: { entries: [] },
+      }),
+    ).toBe("ru");
+    expect(
+      detectInterfaceLang({
+        passport: { name: "Alice", offers: ["Rust"], asks: ["Feedback"] },
+        index: { entries: [] },
+      }),
+    ).toBe("en");
   });
 });
