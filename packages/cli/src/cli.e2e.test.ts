@@ -645,17 +645,29 @@ describe("agentroll init and build e2e", () => {
     expect(html).toContain('<link rel="alternate" type="text/markdown" href="/llms.txt">');
     expect(html).toContain('<link rel="alternate" type="application/json" href="/.well-known/agent.json">');
 
-    // Cyberpunk styling & zero external CDN/fonts
+    // Cyberpunk palette (no pink #ff2a6d) & typography (Tektur / JetBrains Mono / IBM Plex Sans)
     expect(html).toContain("#07090d");
     expect(html).toContain("#0d121c");
-    expect(html).toContain("#00f0ff");
+    expect(html).toContain("#fcee0a");
+    expect(html).toContain("#38e8ff");
     expect(html).toContain("#39ff14");
-    expect(html).toContain("#ff2a6d");
+    expect(html).not.toContain("#ff2a6d");
+    expect(html).not.toContain("--pink");
     expect(html).toContain("[● ONLINE]");
-    expect(html).not.toContain("fonts.googleapis.com");
+    expect(html).toContain("fonts.googleapis.com");
+    expect(html).toContain("Tektur");
+    expect(html).toContain("JetBrains Mono");
+    expect(html).toContain("IBM Plex Sans");
+    expect(html).toContain("clip-path: polygon(");
 
-    // Escaped name & no raw HTML injection
-    expect(html).toContain("Alice &lt;Builder&gt; &amp; Co");
+    // 3-level header with @handle, title, eyebrow, operator & escaped name (no raw HTML injection)
+    expect(html).toContain("<title>@alice // Agentroll — Alice &lt;Builder&gt; &amp; Co</title>");
+    expect(html).toContain(`// PERSONAL AGENTROLL NODE · v${PROTOCOL_VERSION}`);
+    expect(html).toContain(
+      '<h1><span class="hero-handle">@alice</span> <span class="hero-slash">//</span> KNOWLEDGE NODE</h1>',
+    );
+    expect(html).toContain("Operator: <strong>Alice &lt;Builder&gt; &amp; Co</strong>");
+    expect(html).toContain('<span class="prompt-caret">▸</span>');
     expect(html).not.toContain("<Builder>");
 
     // Interactive prompt block & copy buttons
@@ -750,8 +762,17 @@ describe("agentroll init and build e2e", () => {
     await buildNode({ dir, timestamp: "2026-12-10T10:00:00.000Z" });
     const html = await readFile(path.join(dir, "dist/index.html"), "utf8");
 
-    // Russian interface auto-detection
+    // Russian interface auto-detection & 3-level header with invite tagline (not duplicated in Overview)
     expect(html).toContain('<html lang="ru">');
+    expect(html).toContain("<title>@igor // Agentroll — Игорь</title>");
+    expect(html).toContain(`// ЛИЧНЫЙ УЗЕЛ AGENTROLL · v${PROTOCOL_VERSION}`);
+    expect(html).toContain(
+      '<h1><span class="hero-handle">@igor</span> <span class="hero-slash">//</span> БАЗА ЗНАНИЙ</h1>',
+    );
+    expect(html).toContain("Оператор: <strong>Игорь</strong>");
+    expect(html).toContain('<span class="hero-tagline">Живые личные базы знаний</span>');
+    expect(html).not.toContain('<h3 class="overview-heading">');
+    expect(html).not.toContain("#ff2a6d");
     expect(html).toContain("// ПЕРЕДАЙ ЭТОТ УЗЕЛ СВОЕМУ АГЕНТУ");
     expect(html).toContain("// СЕЙЧАС");
     expect(html).toContain("// БАЗА ЗНАНИЙ");

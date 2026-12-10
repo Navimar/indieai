@@ -806,6 +806,9 @@ function extractInvitePreview(inviteMd: string): { heading?: string; paragraphs:
 }
 
 interface IndexUiCopy {
+  heroEyebrow: (version: string) => string;
+  heroNodeLabel: string;
+  operatorLabel: string;
   feedTitle: string;
   feedHint: string;
   promptText: (baseUrl: string) => string;
@@ -837,6 +840,9 @@ interface IndexUiCopy {
 
 const INDEX_UI_COPY: Record<InterfaceLang, IndexUiCopy> = {
   ru: {
+    heroEyebrow: (version) => `// ЛИЧНЫЙ УЗЕЛ AGENTROLL · v${version}`,
+    heroNodeLabel: "БАЗА ЗНАНИЙ",
+    operatorLabel: "Оператор:",
     feedTitle: "// ПЕРЕДАЙ ЭТОТ УЗЕЛ СВОЕМУ АГЕНТУ",
     feedHint: "Скопируй промпт и отправь своему ИИ-агенту (Claude, ChatGPT, Antigravity, Cursor и др.):",
     promptText: (baseUrl) =>
@@ -867,6 +873,9 @@ const INDEX_UI_COPY: Record<InterfaceLang, IndexUiCopy> = {
     },
   },
   en: {
+    heroEyebrow: (version) => `// PERSONAL AGENTROLL NODE · v${version}`,
+    heroNodeLabel: "KNOWLEDGE NODE",
+    operatorLabel: "Operator:",
     feedTitle: "// FEED THIS NODE TO YOUR AGENT",
     feedHint: "Copy the prompt below and send it to your AI agent (Claude, ChatGPT, Antigravity, Cursor, etc.):",
     promptText: (baseUrl) =>
@@ -954,19 +963,19 @@ export function renderIndexHtml(params: {
     });
   }
 
+  const invitePreview = hasInvite && inviteContent ? extractInvitePreview(inviteContent) : undefined;
+
   let overviewSection = "";
-  if (hasInvite && inviteContent) {
-    const preview = extractInvitePreview(inviteContent);
-    const headingHtml = preview.heading
-      ? `      <h3 class="overview-heading">${renderInlineMarkdown(preview.heading)}</h3>\n`
-      : "";
-    const paragraphsHtml = preview.paragraphs
+  if (invitePreview) {
+    const paragraphsHtml = invitePreview.paragraphs
       .map((p) => `      ${renderMarkdownFragment(p)}`)
       .join("\n");
     overviewSection = `
     <section id="overview" class="panel">
       <div class="section-label">${escapeHtml(ui.overviewTitle)}</div>
-${headingHtml}${paragraphsHtml}
+      <div class="md-body">
+${paragraphsHtml}
+      </div>
       <div class="section-footer">
         <a class="inline-link" href="/invite.md">${escapeHtml(ui.readInvite)}</a>
       </div>
@@ -1080,73 +1089,85 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
     ? `\n        <a class="inline-link invite-cta" href="/invite.md">${escapeHtml(ui.readInvite)}</a>`
     : "";
 
+  const heroTaglineHtml = invitePreview?.heading
+    ? ` <span class="hero-sub-sep">&middot;</span> <span class="hero-tagline">${renderInlineMarkdown(invitePreview.heading)}</span>`
+    : "";
+
   return `<!doctype html>
 <html lang="${lang}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>${escapeHtml(passport.name)} (@${escapeHtml(passport.handle)}) — Agentroll</title>
+  <title>@${escapeHtml(passport.handle)} // Agentroll — ${escapeHtml(passport.name)}</title>
   <link rel="alternate" type="text/markdown" href="${escapeHtml(sanitizeHref(passport.endpoints.llms_txt))}">
   <link rel="alternate" type="application/json" href="/.well-known/agent.json">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500;700&family=Tektur:wght@600;700;800&display=swap">
   <style>
     :root {
       color-scheme: dark;
       --bg: #07090d;
       --panel: #0d121c;
       --panel-deep: #090d14;
-      --border: #1c2738;
-      --border-glow: rgba(0, 240, 255, 0.28);
-      --text: #dce6f4;
-      --text-muted: #8495ac;
-      --cyan: #00f0ff;
+      --border: #1e2a3d;
+      --border-glow: rgba(56, 232, 255, 0.3);
+      --text: #eaf1fb;
+      --text-muted: #9eb0c8;
+      --yellow: #fcee0a;
+      --cyan: #38e8ff;
+      --cyan-hover: #a5f8ff;
       --lime: #39ff14;
-      --pink: #ff2a6d;
-      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --font-display: "Tektur", "Eurostile", "Orbitron", ui-sans-serif, system-ui, -apple-system, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }
     * { box-sizing: border-box; }
     html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); }
     body {
-      font-family: var(--font-mono);
-      font-size: 14px;
+      font-family: var(--font-sans);
+      font-size: 15px;
       line-height: 1.65;
       min-height: 100vh;
       background-color: var(--bg);
       background-image:
-        linear-gradient(rgba(0, 240, 255, 0.03) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(0, 240, 255, 0.03) 1px, transparent 1px),
-        repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.014) 0px, rgba(255, 255, 255, 0.014) 1px, transparent 1px, transparent 3px);
-      background-size: 32px 32px, 32px 32px, 100% 3px;
+        linear-gradient(rgba(56, 232, 255, 0.018) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(56, 232, 255, 0.018) 1px, transparent 1px),
+        repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.008) 0px, rgba(255, 255, 255, 0.008) 1px, transparent 1px, transparent 4px);
+      background-size: 36px 36px, 36px 36px, 100% 4px;
+      -webkit-font-smoothing: antialiased;
     }
     a { color: var(--cyan); text-decoration: none; transition: color 120ms ease, border-color 120ms ease; }
-    a:hover { color: #8ff8ff; text-decoration: underline; text-underline-offset: 3px; }
+    a:hover { color: var(--cyan-hover); text-decoration: underline; text-underline-offset: 3px; }
     code {
       font-family: var(--font-mono);
-      font-size: 0.92em;
-      background: rgba(0, 240, 255, 0.07);
-      border: 1px solid rgba(0, 240, 255, 0.16);
+      font-size: 0.88em;
+      background: rgba(56, 232, 255, 0.08);
+      border: 1px solid rgba(56, 232, 255, 0.2);
       border-radius: 3px;
-      padding: 0.08em 0.36em;
-      color: #b7f7ff;
+      padding: 0.08em 0.38em;
+      color: #c2f8ff;
       word-break: break-word;
     }
     .shell {
       max-width: 860px;
       margin: 0 auto;
-      padding: 1.25rem 1.25rem 3rem;
+      padding: 1.3rem 1.25rem 3.25rem;
       display: flex;
       flex-direction: column;
-      gap: 1.1rem;
+      gap: 1.15rem;
     }
     .status-bar {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       gap: 0.5rem 0.75rem;
-      padding: 0.55rem 0.9rem;
+      padding: 0.55rem 0.95rem;
       background: var(--panel-deep);
       border: 1px solid var(--border);
       border-left: 3px solid var(--lime);
-      border-radius: 4px;
+      border-radius: 3px;
+      font-family: var(--font-mono);
       font-size: 12px;
       letter-spacing: 0.03em;
       color: var(--text-muted);
@@ -1154,41 +1175,86 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
     .status-online {
       color: var(--lime);
       font-weight: 700;
-      text-shadow: 0 0 8px rgba(57, 255, 20, 0.45);
+      text-shadow: 0 0 8px rgba(57, 255, 20, 0.42);
       white-space: nowrap;
     }
-    .status-sep { color: #36475f; }
+    .status-sep { color: #3c4f69; }
     .status-item { color: var(--text); }
     .hero {
-      padding: 1.25rem 1.35rem;
-      background: linear-gradient(180deg, rgba(0, 240, 255, 0.05), rgba(13, 18, 28, 0.96));
+      position: relative;
+      padding: 1.4rem 1.5rem 1.35rem 1.6rem;
+      background:
+        linear-gradient(135deg, rgba(252, 238, 10, 0.06) 0%, rgba(56, 232, 255, 0.05) 38%, rgba(13, 18, 28, 0.98) 100%);
       border: 1px solid var(--border-glow);
-      border-radius: 6px;
-      box-shadow: 0 0 24px rgba(0, 240, 255, 0.05);
+      border-left: 4px solid var(--yellow);
+      clip-path: polygon(0 0, calc(100% - 18px) 0, 100% 18px, 100% 100%, 14px 100%, 0 calc(100% - 14px));
+      box-shadow: 0 0 28px rgba(56, 232, 255, 0.05);
+    }
+    .hero::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 68px;
+      height: 2px;
+      background: var(--yellow);
+    }
+    .hero::after {
+      content: "";
+      position: absolute;
+      right: 12px;
+      bottom: 10px;
+      width: 24px;
+      height: 2px;
+      background: rgba(252, 238, 10, 0.45);
+    }
+    .hero-eyebrow {
+      font-family: var(--font-display);
+      font-size: 11.5px;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--yellow);
+      margin-bottom: 0.45rem;
     }
     .hero h1 {
       margin: 0;
-      font-size: clamp(1.5rem, 3.2vw, 2.05rem);
-      line-height: 1.2;
-      letter-spacing: -0.01em;
-      color: #f2f7ff;
+      font-family: var(--font-display);
+      font-size: clamp(1.55rem, 3.4vw, 2.2rem);
+      font-weight: 800;
+      line-height: 1.15;
+      letter-spacing: 0.02em;
+      color: #f5f9ff;
     }
+    .hero-handle { color: var(--cyan); }
+    .hero-slash { color: var(--yellow); font-weight: 700; }
+    .hero-sub {
+      margin-top: 0.55rem;
+      font-family: var(--font-sans);
+      font-size: 15px;
+      color: var(--text-muted);
+      line-height: 1.5;
+    }
+    .hero-sub strong { color: var(--text); font-weight: 600; }
+    .hero-sub-sep { color: var(--yellow); margin: 0 0.35rem; font-weight: 700; }
+    .hero-tagline { color: var(--text); }
     .hero-url {
-      margin-top: 0.45rem;
+      margin-top: 0.6rem;
+      font-family: var(--font-mono);
       font-size: 13px;
       color: var(--text-muted);
       word-break: break-all;
     }
-    .hero-url .prompt-caret { color: var(--pink); margin-right: 0.35rem; }
+    .hero-url .prompt-caret { color: var(--yellow); margin-right: 0.4rem; font-weight: 700; }
     .panel {
       background: var(--panel);
       border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 1.15rem 1.25rem;
+      border-radius: 4px;
+      padding: 1.2rem 1.3rem;
     }
     .panel-connect {
       border-color: var(--border-glow);
-      box-shadow: inset 0 1px 0 rgba(0, 240, 255, 0.14);
+      box-shadow: inset 0 2px 0 rgba(252, 238, 10, 0.25);
     }
     .panel-now { border-left: 3px solid var(--cyan); }
     .section-head {
@@ -1196,31 +1262,33 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
       align-items: center;
       justify-content: space-between;
       gap: 0.75rem;
-      margin-bottom: 0.6rem;
+      margin-bottom: 0.65rem;
     }
     .section-label {
-      font-size: 12px;
+      font-family: var(--font-display);
+      font-size: 12.5px;
       font-weight: 700;
-      letter-spacing: 0.08em;
-      color: var(--pink);
-      margin-bottom: 0.65rem;
+      letter-spacing: 0.1em;
+      color: var(--yellow);
+      margin-bottom: 0.7rem;
     }
     .section-head .section-label { margin-bottom: 0; }
     .hint {
-      margin: 0 0 0.7rem;
+      margin: 0 0 0.75rem;
       color: var(--text-muted);
-      font-size: 13px;
+      font-family: var(--font-sans);
+      font-size: 14.5px;
     }
     .prompt-box {
       margin: 0;
-      padding: 0.9rem 1rem;
+      padding: 0.95rem 1.05rem;
       background: var(--panel-deep);
-      border: 1px solid rgba(0, 240, 255, 0.22);
-      border-radius: 4px;
-      color: #eaf6ff;
+      border: 1px solid rgba(56, 232, 255, 0.24);
+      border-radius: 3px;
+      color: #edf7ff;
       font-family: var(--font-mono);
       font-size: 13px;
-      line-height: 1.55;
+      line-height: 1.6;
       white-space: pre-wrap;
       word-break: break-word;
     }
@@ -1228,8 +1296,8 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
       display: flex;
       flex-wrap: wrap;
       align-items: center;
-      gap: 0.6rem;
-      margin-top: 0.85rem;
+      gap: 0.65rem;
+      margin-top: 0.9rem;
     }
     .btn {
       appearance: none;
@@ -1237,70 +1305,84 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
       font-family: var(--font-mono);
       font-size: 12px;
       font-weight: 700;
-      letter-spacing: 0.05em;
-      padding: 0.5rem 0.85rem;
-      border-radius: 4px;
+      letter-spacing: 0.06em;
+      padding: 0.55rem 0.95rem;
+      border-radius: 3px;
       border: 1px solid var(--border-glow);
-      background: rgba(0, 240, 255, 0.08);
+      background: rgba(56, 232, 255, 0.08);
       color: var(--cyan);
       transition: background 120ms ease, border-color 120ms ease, color 120ms ease, transform 80ms ease;
     }
-    .btn:hover { background: rgba(0, 240, 255, 0.16); border-color: var(--cyan); }
+    .btn:hover { background: rgba(56, 232, 255, 0.18); border-color: var(--cyan); color: var(--cyan-hover); }
     .btn:active { transform: translateY(1px); }
     .btn-primary {
-      background: rgba(0, 240, 255, 0.16);
-      border-color: var(--cyan);
-      color: #ecfeff;
-      box-shadow: 0 0 12px rgba(0, 240, 255, 0.15);
+      background: var(--yellow);
+      border-color: var(--yellow);
+      color: #07090d;
+      border-radius: 0;
+      clip-path: polygon(0 0, calc(100% - 9px) 0, 100% 9px, 100% 100%, 9px 100%, 0 calc(100% - 9px));
+      padding: 0.58rem 1.1rem;
+      box-shadow: 0 0 14px rgba(252, 238, 10, 0.16);
+    }
+    .btn-primary:hover {
+      background: #fff44f;
+      border-color: #fff44f;
+      color: #07090d;
     }
     .btn.is-copied {
       border-color: var(--lime);
-      background: rgba(57, 255, 20, 0.14);
+      background: rgba(57, 255, 20, 0.16);
       color: var(--lime);
       box-shadow: 0 0 12px rgba(57, 255, 20, 0.22);
     }
-    .inline-link { font-size: 13px; }
+    .inline-link { font-family: var(--font-mono); font-size: 13px; }
     .invite-cta { margin-left: auto; }
-    .overview-heading {
-      margin: 0 0 0.55rem;
-      font-size: 1.05rem;
-      color: #f0f6ff;
-    }
     .entry-heading {
       margin: 0 0 0.6rem;
-      font-size: 1.05rem;
+      font-family: var(--font-display);
+      font-size: 1.15rem;
+      font-weight: 700;
+      letter-spacing: 0.01em;
     }
-    .entry-heading a { color: #f0f6ff; }
+    .entry-heading a { color: #f5f9ff; }
     .entry-heading a:hover { color: var(--cyan); }
-    .md-body p, .panel > p { margin: 0 0 0.65rem; }
+    .md-body {
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.65;
+    }
+    .md-body p, .panel > p { margin: 0 0 0.7rem; }
     .md-body p:last-child, .panel > p:last-child { margin-bottom: 0; }
     .md-list {
       margin: 0;
       padding-left: 1.25rem;
       list-style: none;
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.65;
     }
     .md-list li {
       position: relative;
-      margin-bottom: 0.45rem;
+      margin-bottom: 0.48rem;
     }
     .md-list li:last-child { margin-bottom: 0; }
     .md-list li::before {
       content: "▸";
       position: absolute;
       left: -1.1rem;
-      color: var(--cyan);
+      color: var(--yellow);
     }
-    .section-footer { margin-top: 0.8rem; }
+    .section-footer { margin-top: 0.85rem; }
     .kb-grid {
       display: flex;
       flex-direction: column;
-      gap: 0.85rem;
+      gap: 0.9rem;
     }
     .kb-card {
-      padding: 0.95rem 1.05rem;
+      padding: 1rem 1.1rem;
       background: var(--panel-deep);
       border: 1px solid var(--border);
-      border-radius: 5px;
+      border-radius: 4px;
       transition: border-color 140ms ease;
     }
     .kb-card:hover { border-color: var(--border-glow); }
@@ -1310,42 +1392,49 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
       align-items: baseline;
       justify-content: space-between;
       gap: 0.45rem 0.75rem;
-      margin-bottom: 0.5rem;
+      margin-bottom: 0.55rem;
     }
     .kb-title {
-      font-size: 1rem;
+      font-family: var(--font-display);
+      font-size: 1.08rem;
       font-weight: 700;
-      color: #f0f6ff;
+      letter-spacing: 0.01em;
+      color: #f5f9ff;
     }
     .kb-title:hover { color: var(--cyan); }
     .kb-badges {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
-      gap: 0.4rem;
+      gap: 0.45rem;
     }
     .badge {
       display: inline-flex;
       align-items: center;
+      font-family: var(--font-mono);
       font-size: 11px;
+      font-weight: 500;
       line-height: 1.2;
-      padding: 0.2rem 0.5rem;
-      border-radius: 3px;
+      padding: 0.22rem 0.58rem;
       border: 1px solid var(--border);
       white-space: nowrap;
+      clip-path: polygon(0 0, calc(100% - 6px) 0, 100% 6px, 100% 100%, 6px 100%, 0 calc(100% - 6px));
     }
     .badge-type {
-      color: var(--pink);
-      border-color: rgba(255, 42, 109, 0.35);
-      background: rgba(255, 42, 109, 0.08);
+      color: var(--yellow);
+      border-color: rgba(252, 238, 10, 0.4);
+      background: rgba(252, 238, 10, 0.09);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
     }
     .badge-l2 {
       color: var(--cyan);
-      border-color: rgba(0, 240, 255, 0.25);
-      background: rgba(0, 240, 255, 0.06);
+      border-color: rgba(56, 232, 255, 0.3);
+      background: rgba(56, 232, 255, 0.08);
     }
     .badge-l2:hover {
       border-color: var(--cyan);
+      color: var(--cyan-hover);
       text-decoration: none;
     }
     .badge-muted {
@@ -1353,63 +1442,72 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
       border-color: var(--border);
       background: var(--panel-deep);
     }
-    .kb-brief { color: var(--text); font-size: 13.5px; }
+    .kb-brief {
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.65;
+    }
     .tag-row {
       display: flex;
       flex-wrap: wrap;
       gap: 0.4rem;
-      margin-top: 0.7rem;
+      margin-top: 0.75rem;
     }
     .tag {
-      font-size: 11px;
-      padding: 0.14rem 0.48rem;
-      border-radius: 999px;
-      color: #8af7ff;
-      background: rgba(0, 240, 255, 0.07);
-      border: 1px solid rgba(0, 240, 255, 0.22);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      padding: 0.14rem 0.5rem;
+      border-radius: 3px;
+      color: var(--cyan);
+      background: rgba(56, 232, 255, 0.08);
+      border: 1px solid rgba(56, 232, 255, 0.24);
     }
     .artifacts-row {
-      margin-top: 0.7rem;
-      padding-top: 0.6rem;
+      margin-top: 0.75rem;
+      padding-top: 0.65rem;
       border-top: 1px dashed var(--border);
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       gap: 0.4rem 0.6rem;
+      font-family: var(--font-mono);
       font-size: 12px;
     }
     .artifacts-label { color: var(--text-muted); }
     .artifact-link {
       display: inline-flex;
       align-items: center;
-      gap: 0.3rem;
-      padding: 0.14rem 0.45rem;
+      gap: 0.35rem;
+      padding: 0.16rem 0.5rem;
       border-radius: 3px;
       background: rgba(255, 255, 255, 0.03);
       border: 1px solid var(--border);
       color: var(--text);
     }
-    .artifact-link:hover { border-color: var(--cyan); color: var(--cyan); text-decoration: none; }
+    .artifact-link:hover { border-color: var(--cyan); color: var(--cyan-hover); text-decoration: none; }
     .artifact-kind {
-      color: var(--pink);
+      color: var(--yellow);
       font-size: 11px;
+      font-weight: 700;
       text-transform: uppercase;
     }
     .two-col {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 1.1rem;
+      gap: 1.15rem;
     }
     .empty-state { color: var(--text-muted); font-style: italic; }
     footer.protocol-footer { margin-top: 0.25rem; }
     details.endpoints-details {
       background: var(--panel-deep);
       border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 0.8rem 1.1rem;
+      border-radius: 4px;
+      padding: 0.85rem 1.15rem;
     }
     details.endpoints-details summary {
       cursor: pointer;
+      font-family: var(--font-mono);
       font-size: 12px;
       font-weight: 700;
       letter-spacing: 0.06em;
@@ -1425,7 +1523,7 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
       color: var(--cyan);
       font-weight: 700;
     }
-    details.endpoints-details[open] summary::before { content: "[-]"; color: var(--pink); }
+    details.endpoints-details[open] summary::before { content: "[-]"; color: var(--yellow); }
     details.endpoints-details summary:hover { color: var(--text); }
     .endpoints-body {
       margin-top: 0.9rem;
@@ -1438,7 +1536,8 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
       list-style: none;
       display: flex;
       flex-direction: column;
-      gap: 0.45rem;
+      gap: 0.5rem;
+      font-family: var(--font-mono);
     }
     .ep-list li {
       display: flex;
@@ -1447,7 +1546,7 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
       gap: 0.35rem 0.65rem;
       font-size: 12.5px;
     }
-    .ep-desc { color: var(--text-muted); }
+    .ep-desc { font-family: var(--font-sans); font-size: 13.5px; color: var(--text-muted); }
     .node-meta {
       margin-top: 0.9rem;
       padding-top: 0.75rem;
@@ -1455,12 +1554,13 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
       display: flex;
       flex-direction: column;
       gap: 0.35rem;
+      font-family: var(--font-mono);
       font-size: 12px;
       color: var(--text-muted);
     }
     @media (max-width: 640px) {
       .shell { padding: 0.85rem 0.8rem 2.25rem; gap: 0.9rem; }
-      .panel, .hero { padding: 0.95rem 1rem; }
+      .panel, .hero { padding: 1rem 1.05rem; }
       .two-col { grid-template-columns: 1fr; }
       .invite-cta { margin-left: 0; width: 100%; }
       .kb-card-head { flex-direction: column; align-items: flex-start; }
@@ -1481,8 +1581,10 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
     </div>
 
     <header class="hero">
-      <h1>${escapeHtml(passport.name)}</h1>
-      <div class="hero-url"><span class="prompt-caret">&gt;</span><a href="${escapeHtml(sanitizeHref(passport.base_url))}">${escapeHtml(passport.base_url)}</a></div>
+      <div class="hero-eyebrow">${escapeHtml(ui.heroEyebrow(passport.protocol_version))}</div>
+      <h1><span class="hero-handle">@${escapeHtml(passport.handle)}</span> <span class="hero-slash">//</span> ${escapeHtml(ui.heroNodeLabel)}</h1>
+      <div class="hero-sub"><span>${escapeHtml(ui.operatorLabel)} <strong>${escapeHtml(passport.name)}</strong></span>${heroTaglineHtml}</div>
+      <div class="hero-url"><span class="prompt-caret">▸</span><a href="${escapeHtml(sanitizeHref(passport.base_url))}">${escapeHtml(passport.base_url)}</a></div>
     </header>
 
     <section id="agent-connect" class="panel panel-connect">
