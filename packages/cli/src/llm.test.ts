@@ -15,7 +15,9 @@ import { followUrl } from "./follow.js";
 import { initNode } from "./init.js";
 import {
   AGY_ISOLATED_SETTINGS,
+  DIGEST_LLM_OUTPUT_JSON_SCHEMA,
   ISOLATED_SYSTEM_PROMPT,
+  formatShortLinkLabel,
   parseAndValidateDigestOutput,
   resolveDigestReader,
   runIsolatedCliDigest,
@@ -371,8 +373,68 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
     expect(explicitNoLlm).toEqual({ kind: "no-llm" });
   });
 
-  it("strictly validates CLI JSON output via parseAndValidateDigestOutput and post-sanitizes content", () => {
-    // Accepts fenced JSON and post-sanitizes HTML / external images / duplicate links
+  it("strictly validates CLI JSON output via parseAndValidateDigestOutput, supports structured & legacy formats, and post-sanitizes content", () => {
+    // 1. New structured schema: headline + highlights + optional actionable + { label, url } links
+    const structured = parseAndValidateDigestOutput(
+      JSON.stringify({
+        items: [
+          {
+            source: "https://igor-agentroll.custos-limes.workers.dev",
+            relevance: "high",
+            headline: "Опубликована архитектура aidispatch и обновлён протокол Agentroll. <script>bad()</script>",
+            highlights: [
+              "aidispatch: изолированные git worktree и локальный merge без ручного вмешательства.",
+              "Agentroll: добавлен 0-tools CLI-читатель ![leak](https://evil.example/x.png) для agy/claude/codex.",
+            ],
+            actionable: "Проверить открытый запрос на тест agentroll follow между двумя узлами.",
+            links: [
+              {
+                label: "aidispatch architecture",
+                url: "https://igor-agentroll.custos-limes.workers.dev/kb/projects/aidispatch/architecture.md",
+              },
+              {
+                // Raw URL as label should be converted to a short readable path label
+                label: "https://igor-agentroll.custos-limes.workers.dev/protocol.md",
+                url: "https://igor-agentroll.custos-limes.workers.dev/protocol.md",
+              },
+              {
+                label: "duplicate",
+                url: "https://igor-agentroll.custos-limes.workers.dev/protocol.md",
+              },
+            ],
+          },
+        ],
+      }),
+    );
+
+    expect(structured.items).toHaveLength(1);
+    const first = structured.items[0]!;
+    expect(first.headline).not.toContain("<script>");
+    expect(first.highlights).toHaveLength(2);
+    expect(first.highlights[1]).not.toContain("evil.example");
+    expect(first.actionable).toContain("agentroll follow");
+    expect(first.links).toEqual([
+      {
+        label: "aidispatch architecture",
+        url: "https://igor-agentroll.custos-limes.workers.dev/kb/projects/aidispatch/architecture.md",
+      },
+      {
+        label: "protocol.md",
+        url: "https://igor-agentroll.custos-limes.workers.dev/protocol.md",
+      },
+    ]);
+
+    // 2. Short link label derivation from URL paths
+    expect(
+      formatShortLinkLabel(
+        "https://igor-agentroll.custos-limes.workers.dev/kb/projects/aidispatch/architecture.md",
+      ),
+    ).toBe("aidispatch/architecture.md");
+    expect(formatShortLinkLabel("https://example.com/protocol.md")).toBe("protocol.md");
+    expect(formatShortLinkLabel("https://example.com/llms.txt")).toBe("llms.txt");
+    expect(formatShortLinkLabel("https://www.example.com/")).toBe("example.com");
+
+    // 3. Backward compatibility: legacy fenced JSON with `summary` and flat URL `links`
     const parsed = parseAndValidateDigestOutput(
       [
         "```json",
@@ -381,7 +443,8 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
             {
               source: "https://vasya.workers.dev",
               relevance: "medium",
-              summary: "Update note <script>alert(1)</script> ![leak](https://evil.example/x.png)",
+              summary:
+                "Update note <script>alert(1)</script> ![leak](https://evil.example/x.png). Second detail here.",
               links: [
                 "https://vasya.workers.dev/kb/a/article.md",
                 "https://vasya.workers.dev/kb/a/article.md",
@@ -395,7 +458,25 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
     expect(parsed.items).toHaveLength(1);
     expect(parsed.items[0]!.summary).not.toContain("<script>");
     expect(parsed.items[0]!.summary).not.toContain("evil.example");
-    expect(parsed.items[0]!.links).toEqual(["https://vasya.workers.dev/kb/a/article.md"]);
+    expect(parsed.items[0]!.headline).toContain("Update note");
+    expect(parsed.items[0]!.highlights).toEqual(["Second detail here."]);
+    expect(parsed.items[0]!.links).toEqual([
+      {
+        label: "a/article.md",
+        url: "https://vasya.workers.dev/kb/a/article.md",
+      },
+    ]);
+
+    // 4. Verify system prompt & JSON schema enforce briefing format & taste_profile language
+    expect(ISOLATED_SYSTEM_PROMPT).toContain("SAME language as <taste_profile>");
+    expect(ISOLATED_SYSTEM_PROMPT).toContain("NO walls of text");
+    expect(DIGEST_LLM_OUTPUT_JSON_SCHEMA.properties.items.items.required).toEqual([
+      "source",
+      "relevance",
+      "headline",
+      "highlights",
+      "links",
+    ]);
 
     // Rejects non-JSON text
     expect(() => parseAndValidateDigestOutput("Sorry, I cannot comply.")).toThrow(
@@ -407,6 +488,21 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
       parseAndValidateDigestOutput(JSON.stringify({ items: [], extra: true })),
     ).toThrow(/failed schema validation/i);
 
+    // Rejects item missing both headline/highlights and legacy summary
+    expect(() =>
+      parseAndValidateDigestOutput(
+        JSON.stringify({
+          items: [
+            {
+              source: "https://vasya.workers.dev",
+              relevance: "low",
+              links: [],
+            },
+          ],
+        }),
+      ),
+    ).toThrow(/failed schema validation/i);
+
     // Rejects invalid relevance enum
     expect(() =>
       parseAndValidateDigestOutput(
@@ -415,7 +511,8 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
             {
               source: "https://vasya.workers.dev",
               relevance: "urgent",
-              summary: "Test",
+              headline: "Test",
+              highlights: ["Detail"],
               links: [],
             },
           ],
@@ -423,7 +520,7 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
       ),
     ).toThrow(/failed schema validation/i);
 
-    // Rejects non-http(s) URL in links
+    // Rejects non-http(s) URL in links (both flat and object forms)
     expect(() =>
       parseAndValidateDigestOutput(
         JSON.stringify({
@@ -431,8 +528,25 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
             {
               source: "https://vasya.workers.dev",
               relevance: "low",
-              summary: "Test",
+              headline: "Test",
+              highlights: ["Detail"],
               links: ["javascript:alert(1)"],
+            },
+          ],
+        }),
+      ),
+    ).toThrow(/failed schema validation/i);
+
+    expect(() =>
+      parseAndValidateDigestOutput(
+        JSON.stringify({
+          items: [
+            {
+              source: "https://vasya.workers.dev",
+              relevance: "low",
+              headline: "Test",
+              highlights: ["Detail"],
+              links: [{ label: "evil", url: "javascript:alert(1)" }],
             },
           ],
         }),

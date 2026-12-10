@@ -20,12 +20,15 @@ import {
   readResponseTextWithLimit,
 } from "./follow.js";
 import {
+  formatShortLinkLabel,
+  normalizeDigestItem,
   resolveDigestReader,
   runIsolatedCliDigest,
   runIsolatedZeroToolsDigest,
   type CliCommandChecker,
   type CliReaderRunner,
   type DigestItem,
+  type DigestItemInput,
   type DigestRelevance,
   type IsolatedLlmConfig,
   type LlmCliOption,
@@ -124,12 +127,21 @@ interface CrawlTarget {
   hop: 1 | 2;
 }
 
+export interface DigestSourceMetadata {
+  url: string;
+  pubkey?: string;
+  name?: string;
+  handle?: string;
+  note?: string;
+}
+
 interface CollectedSource {
   target: CrawlTarget;
   block: SanitizedBlock;
   newChanges: ChangeEntry[];
   links: string[];
   displayName?: string;
+  handle?: string;
 }
 
 export function formatShortPubkey(pubkey: string, hexPrefixLen = 8): string {
@@ -153,14 +165,30 @@ function shortenPubkeysInText(text: string, hexPrefixLen = 8): string {
 
 export function formatDigestSourceLabel(params: {
   name?: string;
+  handle?: string;
   note?: string;
   url: string;
   pubkey?: string;
 }): string {
   const cleanNote = params.note ? sanitizeText(params.note, { maxChars: 120 }).content.trim() : "";
   const cleanName = params.name ? sanitizeText(params.name, { maxChars: 120 }).content.trim() : "";
+  const cleanHandle = params.handle
+    ? sanitizeText(params.handle.replace(/^@+/, ""), { maxChars: 60 }).content.trim()
+    : "";
 
-  let baseLabel = cleanNote || cleanName;
+  let baseLabel = cleanNote;
+  let hasHandleParen = false;
+  if (!baseLabel && cleanName) {
+    if (cleanHandle && !cleanName.includes(`@${cleanHandle}`)) {
+      baseLabel = `${cleanName} (@${cleanHandle})`;
+      hasHandleParen = true;
+    } else {
+      baseLabel = cleanName;
+    }
+  }
+  if (!baseLabel && cleanHandle) {
+    baseLabel = `@${cleanHandle}`;
+  }
   if (!baseLabel) {
     try {
       const parsed = new URL(params.url);
@@ -171,9 +199,56 @@ export function formatDigestSourceLabel(params: {
   }
 
   if (params.pubkey) {
-    return `${baseLabel} (${formatShortPubkey(params.pubkey)})`;
+    const shortKey = formatShortPubkey(params.pubkey);
+    return hasHandleParen ? `${baseLabel} · ${shortKey}` : `${baseLabel} (${shortKey})`;
   }
   return baseLabel;
+}
+
+function tryNormalizeUrl(raw: string): string | null {
+  try {
+    return normalizeUrl(raw);
+  } catch {
+    return null;
+  }
+}
+
+function resolveDigestSourceHeading(
+  rawSource: string,
+  sources?: readonly DigestSourceMetadata[],
+): string {
+  const cleanRaw = sanitizeText(rawSource, { maxChars: 240 }).content.replace(/\s+/g, " ").trim();
+  const candidate = cleanRaw || rawSource.trim();
+
+  if (sources && sources.length > 0) {
+    const urlMatch = /https?:\/\/[^\s)<>]+/i.exec(candidate);
+    const extractedUrl = urlMatch ? tryNormalizeUrl(urlMatch[0]!.replace(/[.,;:]+$/, "")) : null;
+    const pubkeyMatch = /\b([a-z0-9_-]+:[0-9a-f]{16,})\b/i.exec(candidate);
+    const extractedPubkey = pubkeyMatch?.[1]?.toLowerCase() ?? null;
+
+    for (const src of sources) {
+      if (extractedUrl) {
+        const srcNorm = tryNormalizeUrl(src.url);
+        if (srcNorm && srcNorm === extractedUrl) {
+          return formatDigestSourceLabel(src);
+        }
+      }
+      if (extractedPubkey && src.pubkey && src.pubkey.toLowerCase() === extractedPubkey) {
+        return formatDigestSourceLabel(src);
+      }
+      if (src.pubkey) {
+        const shortKey = formatShortPubkey(src.pubkey).toLowerCase();
+        if (candidate.toLowerCase().includes(shortKey)) {
+          return formatDigestSourceLabel(src);
+        }
+      }
+      if (candidate === src.url || candidate === formatDigestSourceLabel(src)) {
+        return formatDigestSourceLabel(src);
+      }
+    }
+  }
+
+  return shortenPubkeysInText(candidate);
 }
 
 function sha256(text: string): string {
@@ -340,46 +415,86 @@ function buildDeterministicItems(
     else if (score >= 2) relevance = "medium";
     else relevance = "low";
 
-    let summary: string;
+    let headline: string;
+    let highlights: string[];
     if (newChanges.length > 0) {
-      const parts = newChanges.slice(0, 4).map((ch) => {
-        const cleanSummary = sanitizeText(ch.summary, { maxChars: 240 }).content;
+      const firstChange = newChanges[0]!;
+      const firstVer = firstChange.artifact_version ? ` v${firstChange.artifact_version}` : "";
+      headline =
+        newChanges.length === 1
+          ? `1 new update (${firstChange.change_type}${firstVer}) in ${firstChange.slug}`
+          : `${newChanges.length} new updates (latest: ${firstChange.slug}${firstVer})`;
+
+      const maxShown = newChanges.length > 6 ? 5 : 6;
+      highlights = newChanges.slice(0, maxShown).map((ch) => {
+        const cleanSummary = sanitizeText(ch.summary, { maxChars: 220 }).content.trim();
         const ver = ch.artifact_version ? ` v${ch.artifact_version}` : "";
         return `[${ch.change_type}${ver}] ${ch.slug}: ${cleanSummary}`;
       });
-      const extra =
-        newChanges.length > 4 ? ` (+${newChanges.length - 4} more updates)` : "";
-      summary = `${parts.join("; ")}${extra}`;
+      if (newChanges.length > 6) {
+        highlights.push(`+${newChanges.length - maxShown} more updates in changes.json`);
+      }
     } else {
-      const firstLines = block.content
+      const contentLines = block.content
         .split("\n")
-        .map((l) => l.trim())
-        .filter((l) => l.length > 0)
-        .slice(0, 3)
-        .join(" ");
-      summary =
-        sanitizeText(firstLines, { maxChars: 320 }).content ||
-        "Source fetched with no structured changelog entries.";
+        .map((l) => sanitizeText(l, { maxChars: 260 }).content.trim())
+        .filter((l) => l.length > 0);
+      if (contentLines.length > 1) {
+        headline = contentLines[0]!.slice(0, 200);
+        highlights = contentLines.slice(1, 5);
+      } else if (contentLines.length === 1) {
+        headline = contentLines[0]!.slice(0, 200);
+        highlights = [contentLines[0]!];
+      } else {
+        headline = "Source fetched with no structured changelog entries.";
+        highlights = [headline];
+      }
     }
 
-    const sourceLabel = formatDigestSourceLabel({
-      ...(entry.displayName !== undefined ? { name: entry.displayName } : {}),
-      ...(target.note !== undefined ? { note: target.note } : {}),
-      url: block.source.url,
-      ...(block.source.pubkey !== undefined ? { pubkey: block.source.pubkey } : {}),
-    });
+    const formattedLinks = [...new Set(links)].slice(0, 6).map((url) => ({
+      label: formatShortLinkLabel(url),
+      url,
+    }));
 
-    return {
-      source: sourceLabel,
+    return normalizeDigestItem({
+      source: block.source.url,
       relevance,
-      summary,
-      links: [...new Set(links)].slice(0, 10),
-    };
+      headline,
+      highlights,
+      links: formattedLinks,
+    });
   });
 
   const order: Record<DigestRelevance, number> = { high: 0, medium: 1, low: 2 };
   items.sort((a, b) => order[a.relevance] - order[b.relevance]);
   return items;
+}
+
+const MAX_RENDERED_LINKS = 6;
+
+function formatDigestTimestamp(iso: string): string {
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(iso)) {
+    return `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC`;
+  }
+  return iso;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function sanitizeSingleLine(text: string, maxChars: number): string {
+  return sanitizeText(text, { maxChars }).content.replace(/\s+/g, " ").trim();
+}
+
+function escapeMarkdownLinkLabel(label: string): string {
+  return label.replace(/[[\]]/g, (ch) => `\\${ch}`);
 }
 
 export function renderDigestMarkdown(params: {
@@ -390,7 +505,8 @@ export function renderDigestMarkdown(params: {
   nodesVisited: number;
   sourcesWithUpdates: number;
   bytesDownloaded: number;
-  items: readonly DigestItem[];
+  items: readonly (DigestItem | DigestItemInput)[];
+  sources?: readonly DigestSourceMetadata[];
   warnings: readonly DigestWarning[];
 }): string {
   const {
@@ -402,29 +518,27 @@ export function renderDigestMarkdown(params: {
     sourcesWithUpdates,
     bytesDownloaded,
     items,
+    sources,
     warnings,
   } = params;
+
+  const readerLabel =
+    mode === "llm"
+      ? `isolated 0-tools LLM (${modelLabel ?? "configured"})`
+      : "deterministic (--no-llm, 0 tokens)";
 
   const lines: string[] = [];
   lines.push("# Personal Agent Digest");
   lines.push("");
-  lines.push(`- **Generated:** ${generatedAt}`);
+  lines.push(`${formatDigestTimestamp(generatedAt)} · Reader: ${readerLabel}`);
   lines.push(
-    `- **Reader mode:** ${
-      mode === "llm"
-        ? `isolated 0-tools LLM (${modelLabel ?? "configured"})`
-        : "deterministic (--no-llm, 0 tokens)"
-    }`,
-  );
-  lines.push(
-    `- **Scope:** hops=${hops}, nodes scanned=${nodesVisited}, sources with updates=${sourcesWithUpdates}, downloaded=${bytesDownloaded} bytes`,
-  );
-  lines.push(
-    "- **Security boundary:** external inputs were stripped by the 0-token pre-LLM sanitizer and rendered directly for human reading outside the working agent context.",
+    `Checked ${nodesVisited} ${nodesVisited === 1 ? "node" : "nodes"} (hops=${hops}) · ${sourcesWithUpdates} updated · ${formatBytes(bytesDownloaded)}`,
   );
   lines.push("");
 
-  if (items.length === 0) {
+  const normalizedItems = items.map((raw) => normalizeDigestItem(raw));
+
+  if (normalizedItems.length === 0) {
     lines.push("## Updates");
     lines.push("");
     lines.push("_No new relevant updates found._");
@@ -437,21 +551,60 @@ export function renderDigestMarkdown(params: {
     ];
 
     for (const group of groups) {
-      const groupItems = items.filter((i) => i.relevance === group.level);
+      const groupItems = normalizedItems.filter((i) => i.relevance === group.level);
       if (groupItems.length === 0) continue;
 
       lines.push(`## ${group.title}`);
       lines.push("");
       for (const item of groupItems) {
-        lines.push(`### ${shortenPubkeysInText(item.source)}`);
-        lines.push(`- **Relevance:** \`${item.relevance}\``);
-        lines.push(`- **Summary:** ${item.summary}`);
-        if (item.links.length > 0) {
-          lines.push(
-            `- **Links:** ${item.links.map((link) => `[${link}](${link})`).join(", ")}`,
-          );
-        }
+        const heading = sanitizeSingleLine(
+          resolveDigestSourceHeading(item.source, sources),
+          200,
+        );
+        lines.push(`### ${heading}`);
         lines.push("");
+
+        const cleanHeadline = sanitizeSingleLine(item.headline, 200);
+        if (cleanHeadline) {
+          lines.push(`> ${cleanHeadline}`);
+          lines.push("");
+        }
+
+        const cleanHighlights = item.highlights
+          .map((h) => sanitizeSingleLine(h, 300))
+          .filter((h) => h.length > 0);
+
+        const isSingleDuplicateHeadline =
+          cleanHighlights.length === 1 &&
+          cleanHeadline.length > 0 &&
+          cleanHighlights[0]!.toLowerCase() === cleanHeadline.toLowerCase();
+
+        if (cleanHighlights.length > 0 && !isSingleDuplicateHeadline) {
+          for (const bullet of cleanHighlights) {
+            lines.push(`- ${bullet}`);
+          }
+          lines.push("");
+        }
+
+        if (item.actionable) {
+          const cleanActionable = sanitizeSingleLine(item.actionable, 280);
+          if (cleanActionable) {
+            lines.push(`**Actionable:** ${cleanActionable}`);
+            lines.push("");
+          }
+        }
+
+        const safeLinks: string[] = [];
+        for (const link of item.links.slice(0, MAX_RENDERED_LINKS)) {
+          const checkedUrl = HttpUrlSchema.safeParse(link.url);
+          if (!checkedUrl.success) continue;
+          const cleanLabel = sanitizeSingleLine(link.label, 80) || formatShortLinkLabel(checkedUrl.data);
+          safeLinks.push(`[${escapeMarkdownLinkLabel(cleanLabel)}](${checkedUrl.data})`);
+        }
+        if (safeLinks.length > 0) {
+          lines.push(safeLinks.join(" · "));
+          lines.push("");
+        }
       }
     }
   }
@@ -460,10 +613,18 @@ export function renderDigestMarkdown(params: {
     lines.push("## Notices & Skipped Sources");
     lines.push("");
     for (const warning of warnings) {
-      lines.push(`- \`${warning.url}\`: ${warning.reason}`);
+      const cleanUrl = sanitizeSingleLine(warning.url, 300);
+      const cleanReason = sanitizeSingleLine(warning.reason, 300);
+      lines.push(`- \`${cleanUrl}\`: ${cleanReason}`);
     }
     lines.push("");
   }
+
+  lines.push("---");
+  lines.push("");
+  lines.push(
+    "_0-tools security boundary: external inputs were pre-sanitized deterministically and rendered directly for human reading outside the working agent context._",
+  );
 
   return `${lines.join("\n").trimEnd()}\n`;
 }
@@ -772,6 +933,7 @@ export async function runDigest(options: DigestOptions): Promise<DigestResult> {
         newChanges,
         links: candidateLinks,
         ...(passport?.name ? { displayName: passport.name } : {}),
+        ...(passport?.handle ? { handle: passport.handle } : {}),
       });
     } else {
       // Plain web link: try /llms.txt for origin-level URLs, fallback to fetching URL directly
@@ -894,6 +1056,14 @@ export async function runDigest(options: DigestOptions): Promise<DigestResult> {
     }
   }
 
+  const sourceMetadata: DigestSourceMetadata[] = collected.map((c) => ({
+    url: c.block.source.url,
+    ...(c.block.source.pubkey !== undefined ? { pubkey: c.block.source.pubkey } : {}),
+    ...(c.displayName !== undefined ? { name: c.displayName } : {}),
+    ...(c.handle !== undefined ? { handle: c.handle } : {}),
+    ...(c.target.note !== undefined ? { note: c.target.note } : {}),
+  }));
+
   const markdown = renderDigestMarkdown({
     generatedAt: isoNow,
     mode,
@@ -903,6 +1073,7 @@ export async function runDigest(options: DigestOptions): Promise<DigestResult> {
     sourcesWithUpdates: collected.length,
     bytesDownloaded,
     items,
+    sources: sourceMetadata,
     warnings,
   });
 

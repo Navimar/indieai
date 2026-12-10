@@ -513,10 +513,13 @@ describe("agentroll follow, comment, digest, and deploy integration tests", () =
     expect(res1.items).toHaveLength(2);
 
     const rendered = await readFile(digestOut, "utf8");
-    expect(rendered).toContain("Released Godot combat build v0.4");
-    expect(rendered).toContain("Published Godot stylized shader breakdown.");
-    expect(rendered).toContain(`### Vasya (${formatShortPubkey(hop1Node.id)})`);
-    expect(rendered).toContain(`### Katya (${formatShortPubkey(hop2Node.id)})`);
+    expect(rendered).toContain("- [artifact_release v0.4] projects/tactics: Released Godot combat build v0.4");
+    expect(rendered).toContain("- [section_added] projects/tactics: Initial pitch draft.");
+    expect(rendered).toContain("- [section_added] notes/lowpoly-pipeline: Published Godot stylized shader breakdown.");
+    expect(rendered).toContain(`### Vasya (@vasya) · ${formatShortPubkey(hop1Node.id)}`);
+    expect(rendered).toContain(`### Katya (@katya) · ${formatShortPubkey(hop2Node.id)}`);
+    expect(rendered).toContain("[tactics/article.md](https://vasya.workers.dev/kb/projects/tactics/article.md)");
+    expect(rendered).not.toContain("- **Relevance:**");
     expect(rendered).not.toContain(hop1Node.id);
     expect(rendered).not.toContain(hop2Node.id);
     expect(rendered).not.toContain("<script>");
@@ -553,8 +556,8 @@ describe("agentroll follow, comment, digest, and deploy integration tests", () =
       fetchImpl,
     });
     expect(res3.sourcesWithUpdates).toBe(1);
-    expect(res3.items[0]?.summary).toContain("v0.4");
-    expect(res3.items[0]?.summary).not.toContain("Initial pitch draft");
+    expect(res3.items[0]?.highlights.join("\n")).toContain("v0.4");
+    expect(res3.items[0]?.highlights.join("\n")).not.toContain("Initial pitch draft");
 
     // 4. Add a 2nd top-level web source and verify maxNodes quota caps crawl cleanly
     await followUrl({ dir, url: "https://web-source.example/page", tags: ["shaders"], fetchImpl });
@@ -689,10 +692,12 @@ describe("agentroll follow, comment, digest, and deploy integration tests", () =
     expect(userPrompt).not.toContain("evil.example");
     expect(userPrompt).not.toContain(hiddenTags);
 
-    // Verify rendered digest.md was written and post-sanitized
+    // Verify rendered digest.md was written, matched human node heading, and post-sanitized
     const digestMd = await readFile(path.join(dir, "digest.md"), "utf8");
     expect(digestMd).toContain("isolated 0-tools LLM (openai/mock-reader-mini)");
+    expect(digestMd).toContain(`### Vasya (@vasya) · ${formatShortPubkey(friendNode.id)}`);
     expect(digestMd).toContain("60% lower token use");
+    expect(digestMd).not.toContain("- **Relevance:**");
     expect(digestMd).not.toContain("<script>");
     expect(digestMd).not.toContain("evil.example");
   });
@@ -856,7 +861,7 @@ describe("agentroll follow, comment, digest, and deploy integration tests", () =
     expect(dryRun.summary.addedFiles).toEqual([]);
   });
 
-  it("formats digest.md card headings with human-readable name/note and short pubkey prefix", () => {
+  it("formats digest.md as a scannable briefing with human node headings, bullets, actionable line, short links, and footer boundary", () => {
     const fullPubkey = `ed25519:${"9d7f112f".repeat(8)}`;
     expect(formatShortPubkey(fullPubkey)).toBe("ed25519:9d7f112f…");
 
@@ -868,6 +873,15 @@ describe("agentroll follow, comment, digest, and deploy integration tests", () =
         pubkey: fullPubkey,
       }),
     ).toBe("Игорь — Agentroll (ed25519:9d7f112f…)");
+
+    expect(
+      formatDigestSourceLabel({
+        name: "Igor Vaulin",
+        handle: "igor_vaulin",
+        url: "https://igor-agentroll.custos-limes.workers.dev",
+        pubkey: fullPubkey,
+      }),
+    ).toBe("Igor Vaulin (@igor_vaulin) · ed25519:9d7f112f…");
 
     expect(
       formatDigestSourceLabel({
@@ -886,23 +900,67 @@ describe("agentroll follow, comment, digest, and deploy integration tests", () =
     const md = renderDigestMarkdown({
       generatedAt: "2026-12-10T10:00:00.000Z",
       mode: "llm",
-      modelLabel: "openai/gpt-4o-mini",
+      modelLabel: "cli:agy",
       hops: 1,
-      nodesVisited: 1,
+      nodesVisited: 2,
       sourcesWithUpdates: 1,
-      bytesDownloaded: 512,
+      bytesDownloaded: 2048,
+      sources: [
+        {
+          url: "https://igor-agentroll.custos-limes.workers.dev",
+          pubkey: fullPubkey,
+          name: "Igor Vaulin",
+          handle: "igor_vaulin",
+        },
+      ],
       items: [
         {
-          source: `Игорь (${fullPubkey})`,
+          // Raw canonical URL returned by LLM should resolve to human name + handle + short pubkey
+          source: "https://igor-agentroll.custos-limes.workers.dev/",
           relevance: "high",
-          summary: "Deployed Agentroll MVP.",
-          links: ["https://igor-agentroll.custos-limes.workers.dev"],
+          headline: "Вышло обновление aidispatch и протокола Agentroll.",
+          highlights: [
+            "aidispatch: добавлена изоляция задач в git worktree.",
+            "Agentroll: 0-tools CLI-читатель без API-ключей.",
+          ],
+          actionable: "Проверить `agentroll follow` между двумя узлами.",
+          links: [
+            {
+              label: "llms.txt",
+              url: "https://igor-agentroll.custos-limes.workers.dev/llms.txt",
+            },
+            {
+              label: "aidispatch architecture",
+              url: "https://igor-agentroll.custos-limes.workers.dev/kb/projects/aidispatch/architecture.md",
+            },
+            {
+              label: "protocol.md",
+              url: "https://igor-agentroll.custos-limes.workers.dev/protocol.md",
+            },
+          ],
         },
       ],
       warnings: [],
     });
 
-    expect(md).toContain("### Игорь (ed25519:9d7f112f…)");
+    // Human heading matched from sources, not raw URL
+    expect(md).toContain("### Igor Vaulin (@igor_vaulin) · ed25519:9d7f112f…");
+    expect(md).not.toContain("### https://");
     expect(md).not.toContain(fullPubkey);
+    expect(md).not.toContain("- **Relevance:**");
+
+    // Airy briefing card structure: blockquote teaser, bullet highlights, actionable line, short links
+    expect(md).toContain("> Вышло обновление aidispatch и протокола Agentroll.");
+    expect(md).toContain("- aidispatch: добавлена изоляция задач в git worktree.");
+    expect(md).toContain("- Agentroll: 0-tools CLI-читатель без API-ключей.");
+    expect(md).toContain("**Actionable:** Проверить `agentroll follow` между двумя узлами.");
+    expect(md).toContain(
+      "[llms.txt](https://igor-agentroll.custos-limes.workers.dev/llms.txt) · [aidispatch architecture](https://igor-agentroll.custos-limes.workers.dev/kb/projects/aidispatch/architecture.md) · [protocol.md](https://igor-agentroll.custos-limes.workers.dev/protocol.md)",
+    );
+
+    // Compact header and security boundary in footer
+    expect(md).toContain("2026-12-10 10:00 UTC · Reader: isolated 0-tools LLM (cli:agy)");
+    expect(md).toContain("Checked 2 nodes (hops=1) · 1 updated · 2.0 KB");
+    expect(md.indexOf("## High Priority")).toBeLessThan(md.indexOf("0-tools security boundary"));
   });
 });
