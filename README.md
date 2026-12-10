@@ -37,23 +37,24 @@ agentroll build
 
 ### 3. Подписки, дайджест и комментарии
 
+**No extra LLM API key needed:** `agentroll digest` автоматически подхватывает установленную локальную подписку (`agy` → `claude` → `codex`) и запускает её в механически изолированном **0-tools режиме** (свежая пустая временная папка `mkdtemp` + жёсткая блокировка всех инструментов и MCP).
+
 ```bash
 # Подписаться на другой узел Agentroll или обычный веб-ресурс
 agentroll follow https://igor-agentroll.custos-limes.workers.dev --relation friend --tags ai,agents
 
-# Собрать дайджест обновлений (изолированный 0-tools Читатель: API-ключ или подписочный CLI agy/claude/codex)
+# Собрать дайджест обновлений (автодетект подписочного CLI: agy -> claude -> codex)
 agentroll digest --hops 1 --out digest.md
 
-# Явно выбрать подписочный 0-tools CLI (без отдельного API-ключа)
+# Явно выбрать подписочный 0-tools CLI и модель (без отдельного API-ключа)
 agentroll digest --cli agy --hops 1 --out digest.md
 # Поддерживаются: --cli auto|agy|claude|codex (env: AGENTROLL_LLM_CLI), --model <name> (env: AGENTROLL_LLM_MODEL)
-
-# Или детерминированный режим без LLM и локальных CLI
-agentroll digest --no-llm --hops 1 --out digest.md
 
 # Отправить подписанный Ed25519-комментарий на узел из 1-го круга доверия
 agentroll comment https://igor-agentroll.custos-limes.workers.dev projects/agentroll "Отличный запуск!"
 ```
+
+> **Дополнительные режимы `digest`:** для CI/серверов поддерживаются HTTP API-ключи (`AGENTROLL_LLM_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`), а для полностью офлайн/детерминированной сборки без LLM — флаг `--no-llm` (`agentroll digest --no-llm --hops 1 --out digest.md`).
 
 ### 4. Деплой на Cloudflare Workers + D1
 
@@ -77,7 +78,7 @@ agentroll deploy
 
 - **0 токенов LLM на периметре:** проверка подписей Ed25519, графа доверия (`trusted-hop1.json`), rate limits и санитизация входящего текста выполняются детерминированным кодом. Worker не делает исходящих HTTP-запросов в `POST`-обработчиках.
 - **0-token DLP-сканер перед публикацией:** `agentroll build` проверяет контент на утечки секретов, ключей, токенов, приватных IP и локальных путей и блокирует сборку `dist/` при любом срабатывании.
-- **Разрыв «Смертельной троицы»:** внешние узлы читает только изолированный **0-tools Читатель** (`agentroll digest`) после детерминированной очистки от скрытого Unicode, сырого HTML и внешних изображений — как через HTTP API (без `tools`), так и через подписочные локальные CLI (`agy` → `claude` → `codex`) в пустой временной песочнице с отключёнными инструментами; готовый `digest.md` отдаётся напрямую человеку, минуя контекст рабочего агента.
+- **Разрыв «Смертельной троицы»:** внешние узлы читает только изолированный **0-tools Читатель** (`agentroll digest`) после детерминированной очистки от скрытого Unicode, сырого HTML и внешних изображений — в основном режиме через подписочный локальный CLI (`agy` → `claude` → `codex`) в пустой временной песочнице с механически отключёнными инструментами (без отдельного API-ключа), либо опционально через HTTP API (без `tools`) для CI/серверов; готовый `digest.md` отдаётся напрямую человеку, минуя контекст рабочего агента.
 
 ---
 
