@@ -333,16 +333,19 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
       source: "explicit",
     });
 
-    // 1b. Explicit AGENTROLL_LLM_CLI overrides HTTP API key
+    // 1b. Explicit AGENTROLL_LLM_CLI overrides HTTP API key (warns when no model is configured)
     const envCli = await resolveDigestReader({
       env: { AGENTROLL_LLM_CLI: "codex", AGENTROLL_LLM_EFFORT: "low", OPENAI_API_KEY: "sk-test" },
       checkCliCommand: makeChecker(["agy"]).check,
     });
-    expect(envCli).toEqual({
+    expect(envCli).toMatchObject({
       kind: "cli",
       config: { cli: "codex", effort: "low" },
       source: "explicit",
     });
+    if (envCli.kind === "cli") {
+      expect(envCli.modelWarning).toMatch(/no reader model configured.*codex CLI default.*--model/i);
+    }
 
     // 2. Without explicit CLI, HTTP API key wins over PATH auto-detect and uses modern default models
     const apiChecker = makeChecker(["agy", "claude", "codex"]);
@@ -366,11 +369,14 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
       env: {},
       checkCliCommand: allChecker.check,
     });
-    expect(autoAgy).toEqual({
+    expect(autoAgy).toMatchObject({
       kind: "cli",
       config: { cli: "agy", model: "gemini-4-neon-medium", effort: "medium" },
       source: "auto-detect",
     });
+    if (autoAgy.kind === "cli") {
+      expect(autoAgy.modelWarning).toMatch(/no reader model configured.*gemini-4-neon-medium.*agy models.*--save-reader/i);
+    }
     expect(allChecker.checkedOrder).toEqual(["agy"]);
 
     // 3b. PATH auto-detect falls through agy -> claude
@@ -379,11 +385,14 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
       env: {},
       checkCliCommand: claudeChecker.check,
     });
-    expect(autoClaude).toEqual({
+    expect(autoClaude).toMatchObject({
       kind: "cli",
       config: { cli: "claude", model: "sonnet", effort: "medium" },
       source: "auto-detect",
     });
+    if (autoClaude.kind === "cli") {
+      expect(autoClaude.modelWarning).toMatch(/no reader model configured.*sonnet.*--save-reader/i);
+    }
     expect(claudeChecker.checkedOrder).toEqual(["agy", "claude"]);
 
     // 3c. PATH auto-detect falls through agy -> claude -> codex
@@ -392,11 +401,14 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
       env: {},
       checkCliCommand: codexChecker.check,
     });
-    expect(autoCodex).toEqual({
+    expect(autoCodex).toMatchObject({
       kind: "cli",
       config: { cli: "codex", effort: "medium" },
       source: "auto-detect",
     });
+    if (autoCodex.kind === "cli") {
+      expect(autoCodex.modelWarning).toMatch(/no reader model configured.*codex CLI default.*--model/i);
+    }
     expect(codexChecker.checkedOrder).toEqual(["agy", "claude", "codex"]);
 
     // 4. Nothing available -> no-llm fallback with clear reason
@@ -734,7 +746,8 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
     });
 
     expect(code1).toBe(0);
-    expect(stderr1).toEqual([]);
+    expect(stderr1).toHaveLength(1);
+    expect(stderr1[0]).toMatch(/no reader model configured.*gemini-4-neon-medium.*--save-reader/i);
     expect(cliCalls).toHaveLength(1);
     expect(cliCalls[0]!.command).toBe("agy");
     expect(cliCalls[0]!.args).toContain("--model");
@@ -1165,5 +1178,94 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
     // 4. Invalid .agentroll/reader.json raises a clear error
     await writeFile(readerPath, JSON.stringify({ effort: "ultra" }), "utf8");
     await expect(resolveDigestReader({ dir, env: {} })).rejects.toThrow(/reader\.json/i);
+  });
+
+  it("emits stderr warning when CLI reader model is not configured and persists config with --save-reader", async () => {
+    const dir = await makeTempDir();
+    await initNode({ dir, name: "Igor", handle: "igor", noGit: true });
+
+    const readerPath = getReaderConfigPath(dir);
+    expect(await pathExists(readerPath)).toBe(false);
+
+    // 1. Auto-detected agy without configured model emits stderr notice mentioning fallback & --save-reader
+    const stderrAgy: string[] = [];
+    const codeAgy = await runCli(["digest", dir], {
+      stdout: () => {},
+      stderr: (m) => stderrAgy.push(m),
+      env: {},
+      checkCliCommand: async (cmd) => cmd === "agy",
+    });
+    expect(codeAgy).toBe(0);
+    expect(stderrAgy).toHaveLength(1);
+    expect(stderrAgy[0]).toContain("Notice: no reader model configured");
+    expect(stderrAgy[0]).toContain("gemini-4-neon-medium");
+    expect(stderrAgy[0]).toContain("effort=medium");
+    expect(stderrAgy[0]).toContain("agy models");
+    expect(stderrAgy[0]).toContain("--save-reader");
+
+    // 2. Codex without configured model warns that CLI default is used and recommends --model
+    const stderrCodex: string[] = [];
+    const codeCodex = await runCli(["digest", dir, "--cli", "codex", "--effort", "high"], {
+      stdout: () => {},
+      stderr: (m) => stderrCodex.push(m),
+      env: {},
+    });
+    expect(codeCodex).toBe(0);
+    expect(stderrCodex).toHaveLength(1);
+    expect(stderrCodex[0]).toMatch(/no reader model configured.*codex CLI default.*effort=high.*--model/i);
+
+    // 3. Passing --cli, --model, --effort, and --save-reader suppresses warning and writes .agentroll/reader.json
+    const stdoutSave: string[] = [];
+    const stderrSave: string[] = [];
+    const codeSave = await runCli(
+      [
+        "digest",
+        dir,
+        "--cli",
+        "claude",
+        "--model",
+        "opus",
+        "--effort",
+        "medium",
+        "--save-reader",
+      ],
+      {
+        stdout: (m) => stdoutSave.push(m),
+        stderr: (m) => stderrSave.push(m),
+        env: {},
+      },
+    );
+    expect(codeSave).toBe(0);
+    expect(stderrSave).toEqual([]);
+    expect(stdoutSave.join("\n")).toContain(`Reader:   saved to ${readerPath}`);
+    expect(await pathExists(readerPath)).toBe(true);
+
+    const savedConfig = JSON.parse(await readFile(readerPath, "utf8")) as Record<string, unknown>;
+    expect(savedConfig).toEqual({
+      cli: "claude",
+      model: "opus",
+      effort: "medium",
+    });
+
+    // 4. Subsequent run without flags loads .agentroll/reader.json cleanly with zero stderr warnings
+    const stdoutReuse: string[] = [];
+    const stderrReuse: string[] = [];
+    const codeReuse = await runCli(["digest", dir], {
+      stdout: (m) => stdoutReuse.push(m),
+      stderr: (m) => stderrReuse.push(m),
+      env: {},
+    });
+    expect(codeReuse).toBe(0);
+    expect(stderrReuse).toEqual([]);
+    expect(stdoutReuse.join("\n")).toContain("cli:claude, model:opus, effort:medium");
+
+    // 5. --help documents --save-reader
+    const helpOut: string[] = [];
+    const helpCode = await runCli(["--help"], {
+      stdout: (m) => helpOut.push(m),
+      stderr: () => {},
+    });
+    expect(helpCode).toBe(0);
+    expect(helpOut.join("\n")).toContain("--save-reader");
   });
 });

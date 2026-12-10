@@ -77,6 +77,7 @@ Commands:
     --cli <mode>          Subscription 0-tools CLI: auto | agy | claude | codex (env: AGENTROLL_LLM_CLI)
     --model <name>        Override model for HTTP LLM or CLI reader (env: AGENTROLL_LLM_MODEL)
     --effort <level>      Reasoning effort: low | medium | high (default: medium, env: AGENTROLL_LLM_EFFORT)
+    --save-reader         Save resolved { cli, model, effort } to .agentroll/reader.json
     --no-llm              Deterministic 0-token digest without LLM or local CLI
     --max-nodes <n>       Maximum nodes/sources to visit (default: 50)
     --max-bytes <n>       Maximum total bytes to download (default: 1048576)
@@ -275,6 +276,7 @@ function parseDigestArgs(
   cli?: LlmCliOption;
   model?: string;
   effort?: LlmEffort;
+  saveReader: boolean;
   maxNodes?: number;
   maxBytes?: number;
   help: boolean;
@@ -287,6 +289,7 @@ function parseDigestArgs(
   let cli: LlmCliOption | undefined;
   let model: string | undefined;
   let effort: LlmEffort | undefined;
+  let saveReader = false;
   let maxNodes: number | undefined;
   let maxBytes: number | undefined;
   let help = false;
@@ -297,6 +300,8 @@ function parseDigestArgs(
       help = true;
     } else if (arg === "--no-llm") {
       noLlm = true;
+    } else if (arg === "--save-reader") {
+      saveReader = true;
     } else if (arg === "--since") {
       const value = args[i + 1];
       if (value === undefined) {
@@ -372,6 +377,7 @@ function parseDigestArgs(
     ...(cli !== undefined ? { cli } : {}),
     ...(model !== undefined ? { model } : {}),
     ...(effort !== undefined ? { effort } : {}),
+    saveReader,
     ...(maxNodes !== undefined ? { maxNodes } : {}),
     ...(maxBytes !== undefined ? { maxBytes } : {}),
     help,
@@ -607,6 +613,7 @@ export async function runCli(
         ...(parsed.cli !== undefined ? { cli: parsed.cli } : {}),
         ...(parsed.model !== undefined ? { model: parsed.model } : {}),
         ...(parsed.effort !== undefined ? { effort: parsed.effort } : {}),
+        ...(parsed.saveReader ? { saveReader: true } : {}),
         quotas: {
           ...(parsed.maxNodes !== undefined ? { maxNodes: parsed.maxNodes } : {}),
           ...(parsed.maxBytes !== undefined ? { maxTotalBytes: parsed.maxBytes } : {}),
@@ -629,6 +636,9 @@ export async function runCli(
           `  Scanned:  ${result.nodesVisited} source(s), ${result.sourcesWithUpdates} with updates`,
           `  Items:    ${result.items.length}`,
           `  State:    ${result.statePath}`,
+          ...(result.savedReaderConfigPath
+            ? [`  Reader:   saved to ${result.savedReaderConfigPath}`]
+            : []),
         ].join("\n"),
       );
       return 0;

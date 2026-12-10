@@ -20,12 +20,14 @@ import {
   readResponseTextWithLimit,
 } from "./follow.js";
 import {
+  DEFAULT_LLM_EFFORT,
   formatCliReaderLabel,
   formatShortLinkLabel,
   normalizeDigestItem,
   resolveDigestReader,
   runIsolatedCliDigest,
   runIsolatedZeroToolsDigest,
+  saveDigestReaderConfig,
   type CliCommandChecker,
   type CliReaderRunner,
   type DigestItem,
@@ -95,6 +97,7 @@ export interface DigestOptions {
   cli?: LlmCliOption;
   model?: string;
   effort?: LlmEffort;
+  saveReader?: boolean;
   quotas?: DigestQuotas;
   llmConfig?: IsolatedLlmConfig;
   env?: Record<string, string | undefined>;
@@ -113,6 +116,7 @@ export interface DigestWarning {
 export interface DigestResult {
   outPath: string;
   statePath: string;
+  savedReaderConfigPath?: string;
   mode: "llm" | "no-llm";
   modelLabel?: string;
   hops: 1 | 2;
@@ -797,9 +801,30 @@ export async function runDigest(options: DigestOptions): Promise<DigestResult> {
     ...(options.checkCliCommand !== undefined ? { checkCliCommand: options.checkCliCommand } : {}),
   });
 
+  const emitStderr = options.stderr ?? ((msg: string) => console.error(msg));
   if (resolvedReader.kind === "no-llm" && resolvedReader.fallbackReason) {
-    const emitStderr = options.stderr ?? ((msg: string) => console.error(msg));
     emitStderr(resolvedReader.fallbackReason);
+  } else if (resolvedReader.kind === "cli" && resolvedReader.modelWarning) {
+    emitStderr(resolvedReader.modelWarning);
+  }
+
+  let savedReaderConfigPath: string | undefined;
+  if (options.saveReader) {
+    if (resolvedReader.kind === "cli") {
+      savedReaderConfigPath = await saveDigestReaderConfig(dir, {
+        cli: resolvedReader.config.cli,
+        ...(resolvedReader.config.model !== undefined
+          ? { model: resolvedReader.config.model }
+          : {}),
+        effort: resolvedReader.config.effort ?? DEFAULT_LLM_EFFORT,
+      });
+    } else if (resolvedReader.kind === "http") {
+      savedReaderConfigPath = await saveDigestReaderConfig(dir, {
+        ...(options.cli !== undefined ? { cli: options.cli } : {}),
+        model: resolvedReader.config.model,
+        ...(options.effort !== undefined ? { effort: options.effort } : {}),
+      });
+    }
   }
 
   const linksDoc = await readLinksFile(dir);
@@ -1216,6 +1241,7 @@ export async function runDigest(options: DigestOptions): Promise<DigestResult> {
   return {
     outPath,
     statePath,
+    ...(savedReaderConfigPath !== undefined ? { savedReaderConfigPath } : {}),
     mode,
     ...(modelLabel !== undefined ? { modelLabel } : {}),
     hops,

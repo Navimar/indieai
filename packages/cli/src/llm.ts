@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
-import { access, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { HttpUrlSchema } from "@agentroll/protocol";
@@ -208,7 +208,12 @@ export type CliCommandChecker = (
 ) => Promise<boolean>;
 
 export type ResolvedDigestReader =
-  | { kind: "cli"; config: IsolatedCliConfig; source: "explicit" | "auto-detect" }
+  | {
+      kind: "cli";
+      config: IsolatedCliConfig;
+      source: "explicit" | "auto-detect";
+      modelWarning?: string;
+    }
   | { kind: "http"; config: IsolatedLlmConfig }
   | { kind: "no-llm"; fallbackReason?: string };
 
@@ -431,6 +436,34 @@ export async function loadDigestReaderConfig(
   return checked.data;
 }
 
+export async function saveDigestReaderConfig(
+  nodeDir: string,
+  config: DigestReaderConfig,
+): Promise<string> {
+  const checked = DigestReaderConfigSchema.parse(config);
+  const configPath = getReaderConfigPath(nodeDir);
+  await mkdir(path.dirname(configPath), { recursive: true });
+  await writeFile(configPath, `${JSON.stringify(checked, null, 2)}\n`, "utf8");
+  return configPath;
+}
+
+export function buildUnconfiguredModelWarning(
+  cli: LlmCliProvider,
+  config: IsolatedCliConfig,
+): string {
+  const effort = config.effort ?? DEFAULT_LLM_EFFORT;
+  if (config.model) {
+    const modelCheckHint =
+      cli === "agy"
+        ? "Check available models (e.g. agy models)"
+        : cli === "claude"
+          ? "Check available models (e.g. sonnet/opus)"
+          : "Check available models";
+    return `Notice: no reader model configured (.agentroll/reader.json or --model). Using fallback ${config.model} (effort=${effort}). ${modelCheckHint} and save your choice with --cli ${cli} --model <name> --effort medium --save-reader.`;
+  }
+  return `Notice: no reader model configured (.agentroll/reader.json or --model). Using ${cli} CLI default (effort=${effort}). Explicitly pass --model <name> and save your choice with --cli ${cli} --model <name> --effort medium --save-reader.`;
+}
+
 export function formatCliReaderLabel(config: IsolatedCliConfig): string {
   const model = config.model?.trim() || DEFAULT_CLI_MODELS[config.cli];
   const effort = config.effort ?? DEFAULT_LLM_EFFORT;
@@ -525,13 +558,25 @@ export async function resolveDigestReader(
     };
   };
 
-  // 1. Explicit --cli <agy|claude|codex>, AGENTROLL_LLM_CLI, or .agentroll/reader.json cli
-  if (cliOption !== "auto") {
+  const buildCliResolution = (
+    cli: LlmCliProvider,
+    source: "explicit" | "auto-detect",
+  ): ResolvedDigestReader => {
+    const config = buildCliConfig(cli);
+    const modelWarning = !modelOverride
+      ? buildUnconfiguredModelWarning(cli, config)
+      : undefined;
     return {
       kind: "cli",
-      config: buildCliConfig(cliOption),
-      source: "explicit",
+      config,
+      source,
+      ...(modelWarning !== undefined ? { modelWarning } : {}),
     };
+  };
+
+  // 1. Explicit --cli <agy|claude|codex>, AGENTROLL_LLM_CLI, or .agentroll/reader.json cli
+  if (cliOption !== "auto") {
+    return buildCliResolution(cliOption, "explicit");
   }
 
   // 2. Explicit programmatic HTTP config or HTTP API key from env
@@ -556,11 +601,7 @@ export async function resolveDigestReader(
   // 3. Auto-detect subscription CLI in PATH: agy -> claude -> codex
   for (const candidate of CLI_AUTO_DETECT_ORDER) {
     if (await checkCliCommand(candidate, env)) {
-      return {
-        kind: "cli",
-        config: buildCliConfig(candidate),
-        source: "auto-detect",
-      };
+      return buildCliResolution(candidate, "auto-detect");
     }
   }
 
