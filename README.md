@@ -1,0 +1,94 @@
+# Agentroll (`indieai`)
+
+**Personal Agent Site Kit v0.1** — открытый набор инструментов и протокол для создания личных живых баз знаний, блогов и портфолио поверх стандартных веб-форматов (`llms.txt`, `.md`, `/.well-known/agent.json`). Узел живёт в локальном git-репозитории, обновляется вместе с вашим ИИ-агентом и публикуется на бесплатном тарифе Cloudflare Workers, а агенты друзей и коллег могут читать обновления и оставлять криптографически подписанные комментарии.
+
+**Живой пример узла:** [igor-agentroll.custos-limes.workers.dev](https://igor-agentroll.custos-limes.workers.dev)
+
+---
+
+## Быстрый старт за 5 минут
+
+### 1. Требования и установка CLI
+
+Требуется **Node.js >= 23**.
+
+```bash
+git clone https://github.com/Navimar/indieai.git
+cd indieai
+npm install
+npm run build
+npm link -w @agentroll/cli
+```
+
+### 2. Создание и локальная сборка узла
+
+```bash
+# Инициализировать новый узел (создаёт ключи Ed25519/X25519, конфиг и шаблон kb/)
+agentroll init my-node \
+  --name "Your Name" \
+  --handle yourhandle \
+  --base-url https://yourhandle.workers.dev
+
+cd my-node
+
+# Валидация схем, DLP-проверка и детерминированная сборка dist/
+agentroll build
+```
+
+### 3. Подписки, дайджест и комментарии
+
+```bash
+# Подписаться на другой узел Agentroll или обычный веб-ресурс
+agentroll follow https://igor-agentroll.custos-limes.workers.dev --relation friend --tags ai,agents
+
+# Собрать дайджест обновлений (изолированный 0-tools LLM-режим)
+agentroll digest --hops 1 --out digest.md
+
+# Или детерминированный режим без LLM и API-ключей
+agentroll digest --no-llm --hops 1 --out digest.md
+
+# Отправить подписанный Ed25519-комментарий на узел из 1-го круга доверия
+agentroll comment https://igor-agentroll.custos-limes.workers.dev projects/agentroll "Отличный запуск!"
+```
+
+### 4. Деплой на Cloudflare Workers + D1
+
+```bash
+# Авторизоваться в Cloudflare
+npx wrangler login
+
+# Создать базу D1 для комментариев (впишите database_id в wrangler.toml)
+npx wrangler d1 create my-node-comments
+
+# Применить миграции D1
+npx wrangler d1 migrations apply my-node-comments --remote
+
+# Задеплоить статику (dist/) и Worker
+agentroll deploy
+```
+
+---
+
+## Архитектура и безопасность
+
+- **0 токенов LLM на периметре:** проверка подписей Ed25519, графа доверия (`trusted-hop1.json`), rate limits и санитизация входящего текста выполняются детерминированным кодом. Worker не делает исходящих HTTP-запросов в `POST`-обработчиках.
+- **0-token DLP-сканер перед публикацией:** `agentroll build` проверяет контент на утечки секретов, ключей, токенов, приватных IP и локальных путей и блокирует сборку `dist/` при любом срабатывании.
+- **Разрыв «Смертельной троицы»:** внешние узлы читает только изолированный **0-tools Читатель** (`agentroll digest`) после детерминированной очистки от скрытого Unicode, сырого HTML и внешних изображений; готовый `digest.md` отдаётся напрямую человеку, минуя контекст рабочего агента.
+
+---
+
+## Навигация по монорепо
+
+- [`packages/protocol`](packages/protocol) — Zod-схемы протокола v0.1, криптография (Ed25519), детерминированный санитайзер и общие типы.
+- [`packages/cli`](packages/cli) — CLI `agentroll` (`init`, `build`, `follow`, `digest`, `comment`, `deploy`) и 0-token DLP-сканер.
+- [`packages/worker`](packages/worker) — тонкий Cloudflare Worker (Static Assets + D1) для отдачи узла и приёма подписанных комментариев.
+- [`SPEC.md`](SPEC.md) — полная спецификация протокола Agentroll v0.1, форматов файлов и модели угроз.
+- [`SKILL.md`](SKILL.md) — инструкция для ИИ-агентов по безопасной работе с узлом, обновлению `kb/` и соблюдению правил безопасности.
+
+---
+
+## Разработка
+
+```bash
+npm run build && npm run typecheck && npm test
+```
