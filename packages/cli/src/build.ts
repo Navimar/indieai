@@ -26,6 +26,13 @@ import {
   type TrustedHop1Entry,
 } from "@agentroll/protocol";
 import { DlpViolationError, scanNodeForDlp } from "./dlp.js";
+import {
+  INDEX_I18N,
+  SUPPORTED_INDEX_LANGS,
+  buildClientI18nBundle,
+  formatI18nTemplate,
+  serializeJsonForScript,
+} from "./index-i18n.js";
 import { loadNodeKeys } from "./keys.js";
 
 export interface BuildNodeOptions {
@@ -805,124 +812,7 @@ function extractInvitePreview(inviteMd: string): { heading?: string; paragraphs:
   };
 }
 
-interface IndexUiCopy {
-  heroEyebrow: (version: string) => string;
-  heroNodeLabel: string;
-  operatorLabel: string;
-  connectBadge: string;
-  connectHeading: string;
-  feedHint: string;
-  promptBoxTitle: string;
-  promptText: (baseUrl: string) => string;
-  copyPrompt: string;
-  copyPromptTitle: string;
-  copyUrl: string;
-  copyUrlTitle: string;
-  copied: string;
-  readInvite: string;
-  previewDivider: string;
-  overviewTitle: string;
-  nowTitle: string;
-  kbTitle: string;
-  kbEmpty: string;
-  offersTitle: string;
-  asksTitle: string;
-  endpointsSummary: string;
-  artifactsLabel: string;
-  agentIdLabel: string;
-  updatedLabel: string;
-  tokensLabel: (count: number) => string;
-  endpoints: {
-    passport: string;
-    llmsTxt: string;
-    index: string;
-    changes: (count: number) => string;
-    links: string;
-    llmsFullTxt: string;
-    invite: string;
-  };
-}
-
-const INDEX_UI_COPY: Record<InterfaceLang, IndexUiCopy> = {
-  ru: {
-    heroEyebrow: (version) => `// ЛИЧНЫЙ УЗЕЛ AGENTROLL · v${version}`,
-    heroNodeLabel: "БАЗА ЗНАНИЙ",
-    operatorLabel: "Оператор:",
-    connectBadge: "ГЛАВНОЕ ДЕЙСТВИЕ",
-    connectHeading: "Этот сайт сделан для твоего ИИ-агента",
-    feedHint:
-      "Не нужно разбирать всё вручную — нажми кнопку ниже и отправь промпт своему агенту (Claude, ChatGPT, Antigravity, Cursor). Он сам изучит базу и принесёт выжимку под твои задачи.",
-    promptBoxTitle: "Нажми, чтобы скопировать промпт для агента",
-    promptText: (baseUrl) =>
-      `Изучи узел ${baseUrl} (начни с /llms.txt и /invite.md). Расскажи коротко, что там нового и полезного, и как мне подключиться или поднять свой такой же узел.`,
-    copyPrompt: "[ СКОПИРОВАТЬ ПРОМПТ ДЛЯ АГЕНТА ]",
-    copyPromptTitle: "Скопировать готовый промпт для твоего ИИ-агента",
-    copyUrl: "[ Скопировать URL ]",
-    copyUrlTitle: "Скопировать адрес этого узла",
-    copied: "[ СКОПИРОВАНО ✓ ]",
-    readInvite: "Открыть полную инструкцию /invite.md →",
-    previewDivider: "НИЖЕ: ЧТО ПРОЧИТАЕТ ТВОЙ АГЕНТ (ПРЕДПРОСМОТР УЗЛА)",
-    overviewTitle: "// О ЧЁМ ЭТОТ УЗЕЛ",
-    nowTitle: "// СЕЙЧАС",
-    kbTitle: "// БАЗА ЗНАНИЙ",
-    kbEmpty: "Записей пока нет.",
-    offersTitle: "// ЧЕМ ПОМОГУ",
-    asksTitle: "// ЧТО ИЩУ",
-    endpointsSummary: "// ПРОТОКОЛ И ЭНДПОИНТЫ — API для агентов, JSON/Markdown и криптоключ",
-    artifactsLabel: "Артефакты:",
-    agentIdLabel: "Agent ID:",
-    updatedLabel: "Обновлено:",
-    tokensLabel: (count) => `~${count} tok`,
-    endpoints: {
-      passport: "Паспорт узла: идентификатор, ключи, эндпоинты, offers и asks",
-      llmsTxt: "Краткий Markdown-индекс для ИИ-агентов",
-      index: "Полный JSON-каталог с тегами, артефактами и оценкой токенов L2",
-      changes: (count) => `Инкрементальная лента изменений (${count})`,
-      links: "Граф рекомендаций и Web of Trust",
-      llmsFullTxt: "Полный дамп базы знаний в одном файле (L2)",
-      invite: "Обзор и руководство по подключению для людей и агентов",
-    },
-  },
-  en: {
-    heroEyebrow: (version) => `// PERSONAL AGENTROLL NODE · v${version}`,
-    heroNodeLabel: "KNOWLEDGE NODE",
-    operatorLabel: "Operator:",
-    connectBadge: "START HERE",
-    connectHeading: "This node is built for your AI agent",
-    feedHint:
-      "No need to read everything manually — click the button below and send the prompt to your AI agent (Claude, ChatGPT, Antigravity, Cursor). It will inspect the node and bring back a summary tailored to your goals.",
-    promptBoxTitle: "Click to copy the prompt for your AI agent",
-    promptText: (baseUrl) =>
-      `Inspect the node ${baseUrl} (start with /llms.txt and /invite.md). Summarize what is new and useful there, and how I can connect or launch my own node.`,
-    copyPrompt: "[ COPY PROMPT FOR AGENT ]",
-    copyPromptTitle: "Copy the ready-to-use prompt for your AI agent",
-    copyUrl: "[ Copy URL ]",
-    copyUrlTitle: "Copy this node's URL",
-    copied: "[ COPIED ✓ ]",
-    readInvite: "Open full onboarding guide /invite.md →",
-    previewDivider: "BELOW: WHAT YOUR AGENT WILL READ (NODE PREVIEW)",
-    overviewTitle: "// OVERVIEW",
-    nowTitle: "// NOW",
-    kbTitle: "// KNOWLEDGE BASE",
-    kbEmpty: "No entries published yet.",
-    offersTitle: "// OFFERS",
-    asksTitle: "// ASKS",
-    endpointsSummary: "// PROTOCOL & ENDPOINTS — agent API, JSON/Markdown feeds & public key",
-    artifactsLabel: "Artifacts:",
-    agentIdLabel: "Agent ID:",
-    updatedLabel: "Updated:",
-    tokensLabel: (count) => `~${count} tok`,
-    endpoints: {
-      passport: "Machine-readable node identity, keys, endpoints, offers & asks",
-      llmsTxt: "Concise Markdown index for LLM agents",
-      index: "Full JSON catalog with tags, artifacts, and L2 token estimates",
-      changes: (count) => `Incremental changelog (${count} entries)`,
-      links: "Recommendations and Web of Trust links",
-      llmsFullTxt: "Complete knowledge base text in a single file (L2)",
-      invite: "Overview and onboarding guide for readers and agents",
-    },
-  },
-};
+const CLIENT_I18N_JSON = serializeJsonForScript(buildClientI18nBundle());
 
 export function renderIndexHtml(params: {
   passport: AgentPassport;
@@ -934,38 +824,61 @@ export function renderIndexHtml(params: {
 }): string {
   const { passport, index, changes, hasInvite, inviteContent, nowPreviewMd } = params;
   const lang = detectInterfaceLang({ passport, index });
-  const ui = INDEX_UI_COPY[lang];
+  const ui = INDEX_I18N[lang];
   const shortId = formatShortAgentId(passport.id);
   const dateOnly = passport.updated_at.slice(0, 10);
-  const promptText = ui.promptText(passport.base_url);
+  const templateVars = {
+    version: passport.protocol_version,
+    baseUrl: passport.base_url,
+    count: changes.changes.length,
+  };
+  const promptText = formatI18nTemplate(ui.promptText, templateVars);
+  const heroEyebrowText = formatI18nTemplate(ui.heroEyebrow, templateVars);
+  const clientVarsJson = serializeJsonForScript(templateVars);
 
-  const endpointItems: Array<{ label: string; href: string; desc: string }> = [
+  const langOptionsHtml = SUPPORTED_INDEX_LANGS.map((code) => {
+    const selected = code === lang ? " selected" : "";
+    return `<option value="${escapeHtml(code)}"${selected}>${escapeHtml(INDEX_I18N[code].nativeName)}</option>`;
+  }).join("");
+
+  const endpointItems: Array<{
+    i18nKey: keyof typeof ui.endpoints;
+    label: string;
+    href: string;
+    desc: string;
+  }> = [
     {
+      i18nKey: "passport",
       label: "/.well-known/agent.json",
       href: "/.well-known/agent.json",
       desc: ui.endpoints.passport,
     },
     {
+      i18nKey: "llmsTxt",
       label: passport.endpoints.llms_txt,
       href: passport.endpoints.llms_txt,
       desc: ui.endpoints.llmsTxt,
     },
     {
+      i18nKey: "index",
       label: passport.endpoints.index,
       href: passport.endpoints.index,
       desc: ui.endpoints.index,
     },
     {
+      i18nKey: "changes",
       label: passport.endpoints.changes,
       href: passport.endpoints.changes,
-      desc: ui.endpoints.changes(changes.changes.length),
+      desc: formatI18nTemplate(ui.endpoints.changes, templateVars),
     },
     {
+      i18nKey: "links",
       label: passport.endpoints.links,
       href: passport.endpoints.links,
       desc: ui.endpoints.links,
     },
     {
+      i18nKey: "llmsFullTxt",
       label: passport.endpoints.llms_full_txt,
       href: passport.endpoints.llms_full_txt,
       desc: ui.endpoints.llmsFullTxt,
@@ -974,6 +887,7 @@ export function renderIndexHtml(params: {
 
   if (hasInvite) {
     endpointItems.push({
+      i18nKey: "invite",
       label: "/invite.md",
       href: "/invite.md",
       desc: ui.endpoints.invite,
@@ -989,12 +903,12 @@ export function renderIndexHtml(params: {
       .join("\n");
     overviewSection = `
     <section id="overview" class="panel panel-preview">
-      <div class="section-label">${escapeHtml(ui.overviewTitle)}</div>
+      <div class="section-label" data-i18n="overviewTitle">${escapeHtml(ui.overviewTitle)}</div>
       <div class="md-body">
 ${paragraphsHtml}
       </div>
       <div class="section-footer">
-        <a class="inline-link" href="/invite.md">${escapeHtml(ui.readInvite)}</a>
+        <a class="inline-link" href="/invite.md" data-i18n="readInvite">${escapeHtml(ui.readInvite)}</a>
       </div>
     </section>`;
   }
@@ -1009,8 +923,8 @@ ${paragraphsHtml}
     nowSection = `
     <section id="now" class="panel panel-preview panel-now">
       <div class="section-head">
-        <div class="section-label">${escapeHtml(ui.nowTitle)}</div>
-        <a class="badge badge-muted" href="${escapeHtml(sanitizeHref(nowEntry.l1_url))}">article.md</a>
+        <div class="section-label" data-i18n="nowTitle">${escapeHtml(ui.nowTitle)}</div>
+        <a class="badge badge-muted" href="${escapeHtml(sanitizeHref(nowEntry.l1_url))}" dir="ltr">article.md</a>
       </div>
       <h2 class="entry-heading"><a href="${escapeHtml(sanitizeHref(nowEntry.l1_url))}">${escapeHtml(nowEntry.title)}</a></h2>
       <div class="md-body">
@@ -1021,14 +935,14 @@ ${paragraphsHtml}
 
   const kbCardsHtml =
     kbEntries.length === 0
-      ? `      <div class="empty-state">${escapeHtml(ui.kbEmpty)}</div>`
+      ? `      <div class="empty-state" data-i18n="kbEmpty">${escapeHtml(ui.kbEmpty)}</div>`
       : kbEntries
           .map((entry) => {
             const typeBadge = `<span class="badge badge-type">${escapeHtml(entry.type)}</span>`;
             const l2Badge = entry.l2_url
-              ? `<a class="badge badge-l2" href="${escapeHtml(sanitizeHref(entry.l2_url))}">full.md${
+              ? `<a class="badge badge-l2" href="${escapeHtml(sanitizeHref(entry.l2_url))}" dir="ltr">full.md${
                   entry.l2_tokens_approx !== undefined
-                    ? ` &middot; ${escapeHtml(ui.tokensLabel(entry.l2_tokens_approx))}`
+                    ? ` &middot; ~${entry.l2_tokens_approx} tok`
                     : ""
                 }</a>`
               : "";
@@ -1040,7 +954,7 @@ ${paragraphsHtml}
                 : "";
             const artifactsHtml =
               entry.artifacts.length > 0
-                ? `\n        <div class="artifacts-row"><span class="artifacts-label">${escapeHtml(ui.artifactsLabel)}</span> ${entry.artifacts
+                ? `\n        <div class="artifacts-row"><span class="artifacts-label" data-i18n="artifactsLabel">${escapeHtml(ui.artifactsLabel)}</span> ${entry.artifacts
                     .map(
                       (art) =>
                         `<a class="artifact-link" href="${escapeHtml(sanitizeHref(art.url))}"><span class="artifact-kind">${escapeHtml(art.kind)}</span> ${escapeHtml(art.label)}</a>`,
@@ -1063,7 +977,7 @@ ${paragraphsHtml}
     kbEntries.length > 0 || !nowEntry
       ? `
     <section id="knowledge-base" class="panel panel-preview">
-      <div class="section-label">${escapeHtml(ui.kbTitle)}</div>
+      <div class="section-label" data-i18n="kbTitle">${escapeHtml(ui.kbTitle)}</div>
       <div class="kb-grid">
 ${kbCardsHtml}
       </div>
@@ -1073,7 +987,7 @@ ${kbCardsHtml}
   const offersBlock =
     passport.offers.length > 0
       ? `      <section id="offers" class="panel panel-preview">
-        <div class="section-label">${escapeHtml(ui.offersTitle)}</div>
+        <div class="section-label" data-i18n="offersTitle">${escapeHtml(ui.offersTitle)}</div>
         <ul class="md-list">
 ${passport.offers.map((o) => `          <li>${renderInlineMarkdown(o)}</li>`).join("\n")}
         </ul>
@@ -1083,7 +997,7 @@ ${passport.offers.map((o) => `          <li>${renderInlineMarkdown(o)}</li>`).jo
   const asksBlock =
     passport.asks.length > 0
       ? `      <section id="asks" class="panel panel-preview">
-        <div class="section-label">${escapeHtml(ui.asksTitle)}</div>
+        <div class="section-label" data-i18n="asksTitle">${escapeHtml(ui.asksTitle)}</div>
         <ul class="md-list">
 ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join("\n")}
         </ul>
@@ -1098,12 +1012,12 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
   const endpointsHtml = endpointItems
     .map(
       (item) =>
-        `          <li><a class="ep-link" href="${escapeHtml(sanitizeHref(item.href))}"><code>${escapeHtml(item.label)}</code></a> <span class="ep-desc">${escapeHtml(item.desc)}</span></li>`,
+        `          <li><a class="ep-link" href="${escapeHtml(sanitizeHref(item.href))}" dir="ltr"><code dir="ltr">${escapeHtml(item.label)}</code></a> <span class="ep-desc" data-i18n="endpoints.${item.i18nKey}">${escapeHtml(item.desc)}</span></li>`,
     )
     .join("\n");
 
   const inviteActionLink = hasInvite
-    ? `\n        <a class="inline-link invite-cta" href="/invite.md">${escapeHtml(ui.readInvite)}</a>`
+    ? `\n        <a class="inline-link invite-cta" href="/invite.md" data-i18n="readInvite">${escapeHtml(ui.readInvite)}</a>`
     : "";
 
   const heroTaglineHtml = invitePreview?.heading
@@ -1135,9 +1049,9 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
       --cyan: #38e8ff;
       --cyan-hover: #a5f8ff;
       --lime: #39ff14;
-      --font-display: "Tektur", "Eurostile", "Orbitron", ui-sans-serif, system-ui, -apple-system, sans-serif;
-      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-display: "Tektur", "Eurostile", "Orbitron", "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "PingFang TC", "Hiragino Sans", "Yu Gothic UI", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK SC", "Noto Sans Arabic", "Noto Sans Hebrew", "Noto Sans Devanagari", "Noto Sans Georgian", "Noto Sans Thai", "Geeza Pro", "Kohinoor Devanagari", "Thonburi", "Tahoma", sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "PingFang SC", "Hiragino Sans", "Apple SD Gothic Neo", "Noto Sans Mono", "Noto Sans Arabic", "Noto Sans Hebrew", "Noto Sans Devanagari", "Noto Sans Georgian", "Noto Sans Thai", monospace;
+      --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "PingFang TC", "Hiragino Sans", "Yu Gothic UI", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans", "Noto Sans CJK SC", "Noto Sans Arabic", "Noto Sans Hebrew", "Noto Sans Devanagari", "Noto Sans Georgian", "Noto Sans Thai", "Geeza Pro", "Kohinoor Devanagari", "Thonburi", "Tahoma", sans-serif;
     }
     * { box-sizing: border-box; }
     html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); }
@@ -1165,6 +1079,8 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
       padding: 0.08em 0.38em;
       color: #c2f8ff;
       word-break: break-word;
+      direction: ltr;
+      unicode-bidi: isolate;
     }
     .shell {
       max-width: 860px;
@@ -1188,6 +1104,7 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
       font-size: 11.5px;
       letter-spacing: 0.03em;
       color: var(--text-muted);
+      direction: ltr;
     }
     .status-online {
       color: var(--lime);
@@ -1197,6 +1114,34 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
     }
     .status-sep { color: #3c4f69; }
     .status-item { color: var(--text); }
+    .lang-select {
+      margin-left: auto;
+      flex-shrink: 0;
+      max-width: 100%;
+      background-color: var(--panel);
+      color: var(--cyan);
+      border: 1px solid rgba(56, 232, 255, 0.34);
+      border-radius: 3px;
+      font-family: var(--font-mono), var(--font-sans);
+      font-size: 11.5px;
+      font-weight: 500;
+      line-height: 1.3;
+      padding: 0.16rem 0.5rem;
+      cursor: pointer;
+      color-scheme: dark;
+      transition: border-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+    }
+    .lang-select:hover,
+    .lang-select:focus {
+      outline: none;
+      border-color: var(--yellow);
+      color: var(--yellow);
+      box-shadow: 0 0 10px rgba(252, 238, 10, 0.18);
+    }
+    .lang-select option {
+      background: #0d121c;
+      color: #eaf1fb;
+    }
     .hero {
       position: relative;
       padding: 0.95rem 1.35rem 0.95rem 1.45rem;
@@ -1243,7 +1188,7 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
       letter-spacing: 0.02em;
       color: #f5f9ff;
     }
-    .hero-handle { color: var(--cyan); }
+    .hero-handle { color: var(--cyan); unicode-bidi: isolate; }
     .hero-slash { color: var(--yellow); font-weight: 700; }
     .hero-sub {
       margin-top: 0.35rem;
@@ -1261,6 +1206,8 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
       font-size: 12.5px;
       color: var(--text-muted);
       word-break: break-all;
+      direction: ltr;
+      unicode-bidi: isolate;
     }
     .hero-url .prompt-caret { color: var(--yellow); margin-right: 0.4rem; font-weight: 700; }
     .panel {
@@ -1343,6 +1290,7 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
       letter-spacing: 0.1em;
       color: var(--cyan);
       user-select: none;
+      direction: ltr;
     }
     .prompt-box {
       margin: 0;
@@ -1659,6 +1607,7 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
       gap: 0.35rem 0.65rem;
       font-size: 12.5px;
     }
+    .ep-link { direction: ltr; unicode-bidi: isolate; }
     .ep-desc { font-family: var(--font-sans); font-size: 13.5px; color: var(--text-muted); }
     .node-meta {
       margin-top: 0.9rem;
@@ -1671,21 +1620,47 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
       font-size: 12px;
       color: var(--text-muted);
     }
+    html[dir="rtl"] .hero {
+      border-left: 1px solid rgba(56, 232, 255, 0.24);
+      border-right: 4px solid var(--yellow);
+      padding: 0.95rem 1.45rem 0.95rem 1.35rem;
+    }
+    html[dir="rtl"] .hero::before { left: auto; right: 0; }
+    html[dir="rtl"] .hero::after { right: auto; left: 12px; }
+    html[dir="rtl"] .hero-url { text-align: right; }
+    html[dir="rtl"] .prompt-frame {
+      border-left: 1px solid rgba(56, 232, 255, 0.36);
+      border-right: 3px solid var(--cyan);
+    }
+    html[dir="rtl"] .panel-now {
+      border-left: 1px solid rgba(30, 42, 61, 0.72);
+      border-right: 3px solid rgba(56, 232, 255, 0.65);
+    }
+    html[dir="rtl"] .invite-cta { margin-left: 0; margin-right: auto; }
+    html[dir="rtl"] .md-list { padding-left: 0; padding-right: 1.25rem; }
+    html[dir="rtl"] .md-list li::before { left: auto; right: -1.1rem; content: "◂"; }
+    html[lang="ar"] *, html[lang="hi"] *, html[lang="th"] * { letter-spacing: normal; }
+    html[lang="ar"] .status-bar, html[lang="ar"] .status-bar *,
+    html[lang="hi"] .status-bar, html[lang="hi"] .status-bar *,
+    html[lang="th"] .status-bar, html[lang="th"] .status-bar * { letter-spacing: 0.03em; }
     @media (max-width: 640px) {
       .shell { padding: 0.8rem 0.75rem 2.25rem; gap: 0.85rem; }
+      .status-bar { gap: 0.38rem 0.55rem; padding: 0.45rem 0.7rem; }
+      .lang-select { font-size: 11px; padding: 0.16rem 0.42rem; }
       .panel, .hero { padding: 0.95rem 1rem; }
       .panel-connect { padding: 1.1rem 1.05rem; }
       .btn-primary { width: 100%; text-align: center; }
       .preview-divider { font-size: 10px; gap: 0.55rem; }
       .two-col { grid-template-columns: 1fr; }
       .invite-cta { margin-left: 0; width: 100%; }
+      html[dir="rtl"] .invite-cta { margin-right: 0; }
       .kb-card-head { flex-direction: column; align-items: flex-start; }
     }
   </style>
 </head>
 <body>
   <div class="shell">
-    <div class="status-bar" role="status">
+    <div class="status-bar" role="status" dir="ltr">
       <span class="status-online">[● ONLINE]</span>
       <span class="status-item">AGENTROLL v${escapeHtml(passport.protocol_version)}</span>
       <span class="status-sep">//</span>
@@ -1694,43 +1669,44 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
       <span class="status-item">${escapeHtml(shortId)}</span>
       <span class="status-sep">//</span>
       <span class="status-item">${escapeHtml(dateOnly)}</span>
+      <select id="lang-select" class="lang-select" aria-label="Language" dir="ltr">${langOptionsHtml}</select>
     </div>
 
     <header class="hero">
-      <div class="hero-eyebrow">${escapeHtml(ui.heroEyebrow(passport.protocol_version))}</div>
-      <h1><span class="hero-handle">@${escapeHtml(passport.handle)}</span> <span class="hero-slash">//</span> ${escapeHtml(ui.heroNodeLabel)}</h1>
-      <div class="hero-sub"><span>${escapeHtml(ui.operatorLabel)} <strong>${escapeHtml(passport.name)}</strong></span>${heroTaglineHtml}</div>
-      <div class="hero-url"><span class="prompt-caret">▸</span><a href="${escapeHtml(sanitizeHref(passport.base_url))}">${escapeHtml(passport.base_url)}</a></div>
+      <div class="hero-eyebrow" data-i18n="heroEyebrow">${escapeHtml(heroEyebrowText)}</div>
+      <h1><span class="hero-handle" dir="ltr">@${escapeHtml(passport.handle)}</span> <span class="hero-slash">//</span> <span data-i18n="heroNodeLabel">${escapeHtml(ui.heroNodeLabel)}</span></h1>
+      <div class="hero-sub"><span><span data-i18n="operatorLabel">${escapeHtml(ui.operatorLabel)}</span> <strong>${escapeHtml(passport.name)}</strong></span>${heroTaglineHtml}</div>
+      <div class="hero-url" dir="ltr"><span class="prompt-caret">▸</span><a href="${escapeHtml(sanitizeHref(passport.base_url))}">${escapeHtml(passport.base_url)}</a></div>
     </header>
 
     <div class="connect-glow">
       <section id="agent-connect" class="panel panel-connect">
-        <div class="connect-badge">${escapeHtml(ui.connectBadge)}</div>
-        <h2 class="connect-heading">${escapeHtml(ui.connectHeading)}</h2>
-        <p class="connect-lead">${escapeHtml(ui.feedHint)}</p>
-        <div class="prompt-frame" data-copy-prompt-frame="agent-prompt" title="${escapeHtml(ui.promptBoxTitle)}">
-          <div class="prompt-frame-bar"><span>PROMPT ▸</span></div>
-          <pre id="agent-prompt" class="prompt-box" title="${escapeHtml(ui.promptBoxTitle)}">${escapeHtml(promptText)}</pre>
+        <div class="connect-badge" data-i18n="connectBadge">${escapeHtml(ui.connectBadge)}</div>
+        <h2 class="connect-heading" data-i18n="connectHeading">${escapeHtml(ui.connectHeading)}</h2>
+        <p class="connect-lead" data-i18n="feedHint">${escapeHtml(ui.feedHint)}</p>
+        <div class="prompt-frame" data-copy-prompt-frame="agent-prompt" data-i18n-title="promptBoxTitle" title="${escapeHtml(ui.promptBoxTitle)}">
+          <div class="prompt-frame-bar" dir="ltr"><span>PROMPT ▸</span></div>
+          <pre id="agent-prompt" class="prompt-box" data-i18n="promptText" data-i18n-title="promptBoxTitle" title="${escapeHtml(ui.promptBoxTitle)}">${escapeHtml(promptText)}</pre>
         </div>
         <div class="actions">
-          <button id="copy-prompt-btn" type="button" class="btn btn-primary" title="${escapeHtml(ui.copyPromptTitle)}" data-copy-target="agent-prompt" data-label="${escapeHtml(ui.copyPrompt)}" data-copied="${escapeHtml(ui.copied)}">${escapeHtml(ui.copyPrompt)}</button>
-          <button type="button" class="btn" title="${escapeHtml(ui.copyUrlTitle)}" data-copy-text="${escapeHtml(passport.base_url)}" data-label="${escapeHtml(ui.copyUrl)}" data-copied="${escapeHtml(ui.copied)}">${escapeHtml(ui.copyUrl)}</button>${inviteActionLink}
+          <button id="copy-prompt-btn" type="button" class="btn btn-primary" title="${escapeHtml(ui.copyPromptTitle)}" data-copy-target="agent-prompt" data-label="${escapeHtml(ui.copyPrompt)}" data-copied="${escapeHtml(ui.copied)}" data-i18n="copyPrompt" data-i18n-title="copyPromptTitle" data-i18n-label="copyPrompt" data-i18n-copied="copied">${escapeHtml(ui.copyPrompt)}</button>
+          <button type="button" class="btn" title="${escapeHtml(ui.copyUrlTitle)}" data-copy-text="${escapeHtml(passport.base_url)}" data-label="${escapeHtml(ui.copyUrl)}" data-copied="${escapeHtml(ui.copied)}" data-i18n="copyUrl" data-i18n-title="copyUrlTitle" data-i18n-label="copyUrl" data-i18n-copied="copied">${escapeHtml(ui.copyUrl)}</button>${inviteActionLink}
         </div>
       </section>
     </div>
 
-    <div class="preview-divider" role="separator"><span>${escapeHtml(ui.previewDivider)}</span></div>${overviewSection}${nowSection}${kbSection}${offersAsksSection}
+    <div class="preview-divider" role="separator"><span data-i18n="previewDivider">${escapeHtml(ui.previewDivider)}</span></div>${overviewSection}${nowSection}${kbSection}${offersAsksSection}
 
     <footer class="protocol-footer">
       <details id="endpoints" class="endpoints-details">
-        <summary>${escapeHtml(ui.endpointsSummary)}</summary>
+        <summary data-i18n="endpointsSummary">${escapeHtml(ui.endpointsSummary)}</summary>
         <div class="endpoints-body">
           <ul class="ep-list">
 ${endpointsHtml}
           </ul>
           <div class="node-meta">
-            <div>${escapeHtml(ui.agentIdLabel)} <code>${escapeHtml(passport.id)}</code></div>
-            <div>${escapeHtml(ui.updatedLabel)} <code>${escapeHtml(passport.updated_at)}</code></div>
+            <div><span data-i18n="agentIdLabel">${escapeHtml(ui.agentIdLabel)}</span> <code dir="ltr">${escapeHtml(passport.id)}</code></div>
+            <div><span data-i18n="updatedLabel">${escapeHtml(ui.updatedLabel)}</span> <code dir="ltr">${escapeHtml(passport.updated_at)}</code></div>
           </div>
         </div>
       </details>
@@ -1738,6 +1714,160 @@ ${endpointsHtml}
   </div>
   <script>
     (function () {
+      var I18N = ${CLIENT_I18N_JSON};
+      var VARS = ${clientVarsJson};
+      var STORAGE_KEY = "agentroll_ui_lang";
+      var LOWER_MAP = {};
+      Object.keys(I18N).forEach(function (code) {
+        LOWER_MAP[code.toLowerCase()] = code;
+      });
+
+      function resolveLangTag(raw) {
+        if (!raw) return null;
+        var norm = String(raw).trim().replace(/_/g, "-").toLowerCase();
+        if (!norm) return null;
+        if (LOWER_MAP[norm]) return LOWER_MAP[norm];
+        var parts = norm.split("-");
+        var base = parts[0] || "";
+        if (base === "zh") {
+          for (var i = 1; i < parts.length; i++) {
+            if (parts[i] === "hant" || parts[i] === "tw" || parts[i] === "hk" || parts[i] === "mo") {
+              return "zh-Hant";
+            }
+          }
+          return "zh-Hans";
+        }
+        if (base === "iw") return "he";
+        if (base === "in") return "id";
+        return LOWER_MAP[base] || null;
+      }
+
+      function getQueryLang() {
+        try {
+          var search = window.location && window.location.search ? window.location.search : "";
+          if (!search) return null;
+          if (typeof URLSearchParams === "function") {
+            return new URLSearchParams(search).get("lang");
+          }
+          var match = /[?&]lang=([^&]+)/.exec(search);
+          return match ? decodeURIComponent(match[1].replace(/\\+/g, " ")) : null;
+        } catch (_) {
+          return null;
+        }
+      }
+
+      function getStoredLang() {
+        try {
+          return window.localStorage ? window.localStorage.getItem(STORAGE_KEY) : null;
+        } catch (_) {
+          return null;
+        }
+      }
+
+      function saveStoredLang(code) {
+        try {
+          if (window.localStorage) window.localStorage.setItem(STORAGE_KEY, code);
+        } catch (_) {}
+      }
+
+      function detectPreferredLang() {
+        var fromQuery = resolveLangTag(getQueryLang());
+        if (fromQuery) return fromQuery;
+        var fromStorage = resolveLangTag(getStoredLang());
+        if (fromStorage) return fromStorage;
+        var langs = navigator.languages;
+        if (langs && langs.length) {
+          for (var i = 0; i < langs.length; i++) {
+            var matched = resolveLangTag(langs[i]);
+            if (matched) return matched;
+          }
+        }
+        var fromLang = resolveLangTag(navigator.language);
+        if (fromLang) return fromLang;
+        return "en";
+      }
+
+      function lookupValue(dict, keyPath) {
+        if (!dict || !keyPath) return undefined;
+        var parts = keyPath.split(".");
+        var cur = dict;
+        for (var i = 0; i < parts.length; i++) {
+          if (cur == null || typeof cur !== "object") return undefined;
+          cur = cur[parts[i]];
+        }
+        return typeof cur === "string" ? cur : undefined;
+      }
+
+      function formatTemplate(str) {
+        return str.replace(/\\{([a-zA-Z0-9_]+)\\}/g, function (m, k) {
+          return Object.prototype.hasOwnProperty.call(VARS, k) ? String(VARS[k]) : m;
+        });
+      }
+
+      function getText(dict, key) {
+        var raw = lookupValue(dict, key);
+        if (raw === undefined) raw = lookupValue(I18N.en, key);
+        return raw === undefined ? null : formatTemplate(raw);
+      }
+
+      function applyLang(rawCode) {
+        var code = resolveLangTag(rawCode) || "en";
+        var dict = I18N[code] || I18N.en;
+        document.documentElement.lang = code;
+        document.documentElement.dir = dict.rtl ? "rtl" : "ltr";
+
+        var textNodes = document.querySelectorAll("[data-i18n]");
+        for (var i = 0; i < textNodes.length; i++) {
+          var el = textNodes[i];
+          var val = getText(dict, el.getAttribute("data-i18n"));
+          if (val !== null) {
+            if (el._copyTimer) {
+              window.clearTimeout(el._copyTimer);
+              el._copyTimer = null;
+            }
+            if (el.classList) el.classList.remove("is-copied");
+            el.textContent = val;
+          }
+        }
+
+        var titleNodes = document.querySelectorAll("[data-i18n-title]");
+        for (var j = 0; j < titleNodes.length; j++) {
+          var tEl = titleNodes[j];
+          var tVal = getText(dict, tEl.getAttribute("data-i18n-title"));
+          if (tVal !== null) tEl.setAttribute("title", tVal);
+        }
+
+        var labelNodes = document.querySelectorAll("[data-i18n-label]");
+        for (var k = 0; k < labelNodes.length; k++) {
+          var lEl = labelNodes[k];
+          var lVal = getText(dict, lEl.getAttribute("data-i18n-label"));
+          if (lVal !== null) lEl.setAttribute("data-label", lVal);
+        }
+
+        var copiedNodes = document.querySelectorAll("[data-i18n-copied]");
+        for (var m = 0; m < copiedNodes.length; m++) {
+          var cEl = copiedNodes[m];
+          var cVal = getText(dict, cEl.getAttribute("data-i18n-copied"));
+          if (cVal !== null) cEl.setAttribute("data-copied", cVal);
+        }
+
+        var select = document.getElementById("lang-select");
+        if (select && select.value !== code) {
+          select.value = code;
+        }
+      }
+
+      var langSelect = document.getElementById("lang-select");
+      if (langSelect) {
+        langSelect.addEventListener("change", function () {
+          var next = resolveLangTag(langSelect.value) || "en";
+          saveStoredLang(next);
+          applyLang(next);
+        });
+      }
+
+      applyLang(detectPreferredLang());
+
       function fallbackCopy(text) {
         var ta = document.createElement("textarea");
         ta.value = text;

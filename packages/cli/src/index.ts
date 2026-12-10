@@ -16,6 +16,7 @@ export * from "./keys.js";
 export * from "./dlp.js";
 export * from "./sanitizer.js";
 export * from "./init.js";
+export * from "./index-i18n.js";
 export * from "./build.js";
 export * from "./follow.js";
 export * from "./llm.js";

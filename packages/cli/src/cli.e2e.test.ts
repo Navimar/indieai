@@ -664,15 +664,19 @@ describe("agentroll init and build e2e", () => {
     expect(html).toContain("<title>@alice // Agentroll — Alice &lt;Builder&gt; &amp; Co</title>");
     expect(html).toContain(`// PERSONAL AGENTROLL NODE · v${PROTOCOL_VERSION}`);
     expect(html).toContain(
-      '<h1><span class="hero-handle">@alice</span> <span class="hero-slash">//</span> KNOWLEDGE NODE</h1>',
+      '<h1><span class="hero-handle" dir="ltr">@alice</span> <span class="hero-slash">//</span> <span data-i18n="heroNodeLabel">KNOWLEDGE NODE</span></h1>',
     );
-    expect(html).toContain("Operator: <strong>Alice &lt;Builder&gt; &amp; Co</strong>");
+    expect(html).toContain(
+      '<span data-i18n="operatorLabel">Operator:</span> <strong>Alice &lt;Builder&gt; &amp; Co</strong>',
+    );
     expect(html).toContain('<span class="prompt-caret">▸</span>');
     expect(html).not.toContain("<Builder>");
 
     // Hero-CTA prompt block, copy buttons & preview divider
-    expect(html).toContain('<div class="connect-badge">START HERE</div>');
-    expect(html).toContain('<h2 class="connect-heading">This node is built for your AI agent</h2>');
+    expect(html).toContain('<div class="connect-badge" data-i18n="connectBadge">START HERE</div>');
+    expect(html).toContain(
+      '<h2 class="connect-heading" data-i18n="connectHeading">This node is built for your AI agent</h2>',
+    );
     expect(html).toContain("No need to read everything manually");
     expect(html).toContain("PROMPT ▸");
     expect(html).toContain('data-copy-prompt-frame="agent-prompt"');
@@ -774,14 +778,20 @@ describe("agentroll init and build e2e", () => {
     expect(html).toContain("<title>@igor // Agentroll — Игорь</title>");
     expect(html).toContain(`// ЛИЧНЫЙ УЗЕЛ AGENTROLL · v${PROTOCOL_VERSION}`);
     expect(html).toContain(
-      '<h1><span class="hero-handle">@igor</span> <span class="hero-slash">//</span> БАЗА ЗНАНИЙ</h1>',
+      '<h1><span class="hero-handle" dir="ltr">@igor</span> <span class="hero-slash">//</span> <span data-i18n="heroNodeLabel">БАЗА ЗНАНИЙ</span></h1>',
     );
-    expect(html).toContain("Оператор: <strong>Игорь</strong>");
+    expect(html).toContain(
+      '<span data-i18n="operatorLabel">Оператор:</span> <strong>Игорь</strong>',
+    );
     expect(html).toContain('<span class="hero-tagline">Живые личные базы знаний</span>');
     expect(html).not.toContain('<h3 class="overview-heading">');
     expect(html).not.toContain("#ff2a6d");
-    expect(html).toContain('<div class="connect-badge">ГЛАВНОЕ ДЕЙСТВИЕ</div>');
-    expect(html).toContain('<h2 class="connect-heading">Этот сайт сделан для твоего ИИ-агента</h2>');
+    expect(html).toContain(
+      '<div class="connect-badge" data-i18n="connectBadge">ГЛАВНОЕ ДЕЙСТВИЕ</div>',
+    );
+    expect(html).toContain(
+      '<h2 class="connect-heading" data-i18n="connectHeading">Этот сайт сделан для твоего ИИ-агента</h2>',
+    );
     expect(html).toContain("Не нужно разбирать всё вручную");
     expect(html).toContain("[ СКОПИРОВАТЬ ПРОМПТ ДЛЯ АГЕНТА ]");
     expect(html).toContain("[ Скопировать URL ]");
