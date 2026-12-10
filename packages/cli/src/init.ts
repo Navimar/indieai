@@ -112,18 +112,22 @@ export async function ensureGitignoreEntries(
 }
 
 function buildTasteTemplate(): string {
-  return `# Personal Interests & Inbound Filter (local-only, never published)
+  return `# Taste Profile (local-only, never published)
 
-## Current Focus (High Priority)
-- Practical engineering write-ups, playable builds, and reproducible benchmarks
+## Current Focus
+- Real engineering write-ups, playable builds, and hard numbers
 - Local-first tools, CLI workflows, and agent harnesses
 
-## Background Interest
-- Small indie projects, postmortems, and useful open-source utilities
+## Nice to See
+- Small indie projects, honest postmortems, and handy open-source utilities
 
-## Hard Filter (Exclude from Digest)
-- Speculative hype or commentary without code, builds, or verifiable artifacts
-- Generic news summaries with no original work
+## Tone
+- Write like a sharp friend in DM: plain, direct, and concrete
+- Pull out what actually broke, what changed, and real lessons — no corporate speak, buzzwords, or feature-list recaps
+
+## Hard Filter (Exclude)
+- Hype or hot takes without code, builds, or real artifacts
+- Generic news recaps with no original work
 `;
 }
 

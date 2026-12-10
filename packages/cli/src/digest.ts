@@ -47,8 +47,10 @@ export const DEFAULT_DIGEST_HOPS = 1;
 export const DEFAULT_MAX_NODES = 50;
 export const DEFAULT_MAX_BYTES_PER_FETCH = 128 * 1024;
 export const DEFAULT_MAX_TOTAL_BYTES = 1024 * 1024;
-export const DEFAULT_MAX_CHARS_PER_SOURCE = 8_000;
+export const DEFAULT_MAX_CHARS_PER_SOURCE = 16_000;
 export const DEFAULT_MAX_CHANGES_PER_NODE = 50;
+export const DEFAULT_MAX_L1_ARTICLES_PER_NODE = 3;
+export const DEFAULT_MAX_L1_CHARS_PER_ARTICLE = 6_000;
 export const DEFAULT_DIGEST_TIMEOUT_MS = 10_000;
 
 const NodeCursorStateSchema = z
@@ -77,6 +79,8 @@ export interface DigestQuotas {
   maxTotalBytes?: number;
   maxCharsPerSource?: number;
   maxChangesPerNode?: number;
+  maxL1ArticlesPerNode?: number;
+  maxL1CharsPerArticle?: number;
   timeoutMs?: number;
 }
 
@@ -299,6 +303,42 @@ function resolveEndpointUrl(baseUrl: string, endpointPath: string): string {
   return parsed.toString();
 }
 
+function extractL1UrlMapFromLlmsTxt(llmsText: string): Map<string, string> {
+  const map = new Map<string, string>();
+  const lineRegex = /^\s*-\s+\[[^\]]+\]\(([^)\s]+)\)\s+\(`([^`]+)`/gm;
+  for (const match of llmsText.matchAll(lineRegex)) {
+    const l1Url = match[1]?.trim();
+    const slug = match[2]?.trim();
+    if (l1Url && slug && !map.has(slug)) {
+      map.set(slug, l1Url);
+    }
+  }
+  return map;
+}
+
+function isNowCoveredInLlmsTxt(
+  llmsText: string,
+  l1UrlMap: ReadonlyMap<string, string>,
+): boolean {
+  if (l1UrlMap.has("now")) {
+    return true;
+  }
+  return /(?:^|\n)##\s+now\b/i.test(llmsText) || /\/kb\/now\/article\.md\b/i.test(llmsText);
+}
+
+function resolveSafeL1Path(slug: string, mappedPath?: string): string {
+  if (
+    mappedPath &&
+    mappedPath.startsWith("/") &&
+    !mappedPath.startsWith("//") &&
+    !mappedPath.includes("..")
+  ) {
+    return mappedPath;
+  }
+  const cleanSlug = slug.replace(/^\/+|\/+$/g, "");
+  return `/kb/${cleanSlug}/article.md`;
+}
+
 export function filterChangesSince(
   changesDoc: ChangesDocument,
   sinceCursor: string | undefined,
@@ -470,7 +510,23 @@ function buildDeterministicItems(
   return items;
 }
 
-const MAX_RENDERED_LINKS = 6;
+const MAX_RENDERED_LINKS = 4;
+
+const ACTIONABLE_PREFIX_RE =
+  /^(?:actionable|open\s+asks?|asks?|открытые\s+запросы|запросы|что\s+сделать)\s*[:—-]\s*/i;
+const EMPTY_ACTIONABLE_RE =
+  /^(?:none|n\/a|null|no|nothing|nothing\s+actionable|нет|отсутствуют|-|—)$/i;
+
+function normalizeActionableLine(raw: string): string | null {
+  let cleaned = sanitizeSingleLine(raw, 280);
+  while (ACTIONABLE_PREFIX_RE.test(cleaned)) {
+    cleaned = cleaned.replace(ACTIONABLE_PREFIX_RE, "").trim();
+  }
+  if (!cleaned || EMPTY_ACTIONABLE_RE.test(cleaned)) {
+    return null;
+  }
+  return cleaned;
+}
 
 function formatDigestTimestamp(iso: string): string {
   if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(iso)) {
@@ -587,7 +643,7 @@ export function renderDigestMarkdown(params: {
         }
 
         if (item.actionable) {
-          const cleanActionable = sanitizeSingleLine(item.actionable, 280);
+          const cleanActionable = normalizeActionableLine(item.actionable);
           if (cleanActionable) {
             lines.push(`**Actionable:** ${cleanActionable}`);
             lines.push("");
@@ -682,6 +738,10 @@ export async function runDigest(options: DigestOptions): Promise<DigestResult> {
   const maxTotalBytes = options.quotas?.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES;
   const maxCharsPerSource = options.quotas?.maxCharsPerSource ?? DEFAULT_MAX_CHARS_PER_SOURCE;
   const maxChangesPerNode = options.quotas?.maxChangesPerNode ?? DEFAULT_MAX_CHANGES_PER_NODE;
+  const maxL1ArticlesPerNode =
+    options.quotas?.maxL1ArticlesPerNode ?? DEFAULT_MAX_L1_ARTICLES_PER_NODE;
+  const maxL1CharsPerArticle =
+    options.quotas?.maxL1CharsPerArticle ?? DEFAULT_MAX_L1_CHARS_PER_ARTICLE;
   const timeoutMs = options.quotas?.timeoutMs ?? DEFAULT_DIGEST_TIMEOUT_MS;
 
   if (!Number.isInteger(maxNodes) || maxNodes < 1) {
@@ -892,6 +952,54 @@ export async function runDigest(options: DigestOptions): Promise<DigestResult> {
         continue;
       }
 
+      const verifiedSource: VerifiedSourceMetadata = {
+        url: target.url,
+        kind: "agent-node",
+        verified: isVerified,
+        ...(verifiedPubkey !== undefined ? { pubkey: verifiedPubkey } : {}),
+        ...(target.relation !== undefined ? { relation: target.relation } : {}),
+        hop: target.hop,
+      };
+
+      // 5. Fetch L1 article.md for up to maxL1ArticlesPerNode freshest unique updated slugs
+      const l1UrlMap = extractL1UrlMapFromLlmsTxt(llmsText);
+      const hasNowInLlms = isNowCoveredInLlmsTxt(llmsText, l1UrlMap);
+      const l1SlugsToFetch: string[] = [];
+      const seenSlugs = new Set<string>();
+      for (const ch of newChanges) {
+        if (l1SlugsToFetch.length >= maxL1ArticlesPerNode) {
+          break;
+        }
+        if (seenSlugs.has(ch.slug)) {
+          continue;
+        }
+        if (ch.slug === "now" && hasNowInLlms) {
+          seenSlugs.add(ch.slug);
+          continue;
+        }
+        seenSlugs.add(ch.slug);
+        l1SlugsToFetch.push(ch.slug);
+      }
+
+      const l1Sections: string[] = [];
+      for (const slug of l1SlugsToFetch) {
+        if (bytesDownloaded >= maxTotalBytes) {
+          break;
+        }
+        const l1Path = resolveSafeL1Path(slug, l1UrlMap.get(slug));
+        const l1Url = resolveEndpointUrl(target.url, l1Path);
+        const l1Fetch = await fetchTextWithBudget(l1Url, "text/markdown, text/plain;q=0.9");
+        if (!l1Fetch.ok || l1Fetch.text.trim().length === 0) {
+          continue;
+        }
+        const sanitizedArticle = sanitizeExternalBlock(l1Fetch.text, verifiedSource, {
+          maxChars: maxL1CharsPerArticle,
+        });
+        if (sanitizedArticle.content.length > 0) {
+          l1Sections.push(`L1 ARTICLE (${slug} — ${l1Url}):\n${sanitizedArticle.content}`);
+        }
+      }
+
       const rawSections: string[] = [];
       if (newChanges.length > 0) {
         rawSections.push("RECENT CHANGES:");
@@ -906,15 +1014,9 @@ export async function runDigest(options: DigestOptions): Promise<DigestResult> {
         rawSections.push("LLMS.TXT OVERVIEW:");
         rawSections.push(llmsText);
       }
-
-      const verifiedSource: VerifiedSourceMetadata = {
-        url: target.url,
-        kind: "agent-node",
-        verified: isVerified,
-        ...(verifiedPubkey !== undefined ? { pubkey: verifiedPubkey } : {}),
-        ...(target.relation !== undefined ? { relation: target.relation } : {}),
-        hop: target.hop,
-      };
+      if (l1Sections.length > 0) {
+        rawSections.push(...l1Sections);
+      }
 
       const sanitizedBlock = sanitizeExternalBlock(
         rawSections.join("\n\n"),
@@ -924,7 +1026,8 @@ export async function runDigest(options: DigestOptions): Promise<DigestResult> {
 
       const candidateLinks: string[] = [target.url];
       for (const ch of newChanges) {
-        candidateLinks.push(resolveEndpointUrl(target.url, `/kb/${ch.slug}/article.md`));
+        const l1Path = resolveSafeL1Path(ch.slug, l1UrlMap.get(ch.slug));
+        candidateLinks.push(resolveEndpointUrl(target.url, l1Path));
       }
 
       collected.push({

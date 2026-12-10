@@ -10,7 +10,13 @@ import {
 } from "@agentroll/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "./cli.js";
-import { runDigest } from "./digest.js";
+import {
+  DEFAULT_MAX_CHARS_PER_SOURCE,
+  DEFAULT_MAX_L1_ARTICLES_PER_NODE,
+  DEFAULT_MAX_L1_CHARS_PER_ARTICLE,
+  renderDigestMarkdown,
+  runDigest,
+} from "./digest.js";
 import { followUrl } from "./follow.js";
 import { initNode } from "./init.js";
 import {
@@ -467,9 +473,11 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
       },
     ]);
 
-    // 4. Verify system prompt & JSON schema enforce briefing format & taste_profile language
+    // 4. Verify system prompt & JSON schema enforce briefing format, anti-slop voice, & taste_profile language
     expect(ISOLATED_SYSTEM_PROMPT).toContain("SAME language as <taste_profile>");
     expect(ISOLATED_SYSTEM_PROMPT).toContain("NO walls of text");
+    expect(ISOLATED_SYSTEM_PROMPT).toContain("AI slop");
+    expect(ISOLATED_SYSTEM_PROMPT).toContain("L1 ARTICLE");
     expect(DIGEST_LLM_OUTPUT_JSON_SCHEMA.properties.items.items.required).toEqual([
       "source",
       "relevance",
@@ -740,5 +748,255 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
     expect(helpCode).toBe(0);
     expect(helpOut.join("\n")).toContain("--cli <mode>");
     expect(helpOut.join("\n")).toContain("--model <name>");
+  });
+
+  it("fetches sanitized L1 article.md for up to 3 freshest unique updated slugs (excluding now in llms.txt), enforces per-article/source limits, and cleans actionable labels", async () => {
+    expect(DEFAULT_MAX_CHARS_PER_SOURCE).toBe(16_000);
+    expect(DEFAULT_MAX_L1_ARTICLES_PER_NODE).toBe(3);
+    expect(DEFAULT_MAX_L1_CHARS_PER_ARTICLE).toBe(6_000);
+
+    const dir = await makeTempDir();
+    await initNode({ dir, name: "Igor", handle: "igor", noGit: true });
+
+    // Verify new human taste.md template includes Tone section
+    const tasteContent = await readFile(path.join(dir, "taste.md"), "utf8");
+    expect(tasteContent).toContain("## Tone");
+    expect(tasteContent).toContain("## Hard Filter");
+
+    const ed = await generateSerializedEd25519KeyPair();
+    const x = await generateSerializedX25519KeyPair();
+    const peerId = formatAgentId(ed.publicKey);
+    const peerUrl = "https://peer.workers.dev";
+
+    const passport = AgentPassportSchema.parse({
+      protocol_version: PROTOCOL_VERSION,
+      id: peerId,
+      name: "Peer Engineer",
+      handle: "peer",
+      base_url: peerUrl,
+      moved_to: null,
+      keys: { signing_ed25519: ed.publicKey, encryption_x25519: x.publicKey },
+      endpoints: {
+        llms_txt: "/llms.txt",
+        llms_full_txt: "/llms-full.txt",
+        index: "/index.json",
+        changes: "/changes.json",
+        links: "/links.json",
+        comments: "/kb/<slug>/comments",
+        inbox: "/inbox",
+        mentions: "/mentions",
+        challenge: "/challenge",
+      },
+      anti_spam: {
+        trusted_hops: 2,
+        stranger_policy: "captcha",
+        supported_challenges: ["hashcash-sha256-v1"],
+      },
+      offers: [],
+      asks: [],
+      updated_at: "2026-12-10T12:00:00Z",
+    });
+
+    const fetchedPaths: string[] = [];
+    const hugeBody = "A".repeat(10_000);
+
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = new URL(typeof input === "string" ? input : input.toString());
+      fetchedPaths.push(url.pathname);
+
+      if (url.pathname === "/.well-known/agent.json") {
+        return new Response(JSON.stringify(passport), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.pathname === "/changes.json") {
+        return new Response(
+          JSON.stringify({
+            cursor: "chg_20261210_005",
+            changes: [
+              // 1. `now` is already in llms.txt -> should be skipped for L1 fetch
+              {
+                id: "chg_20261210_005",
+                timestamp: "2026-12-10T12:00:00Z",
+                slug: "now",
+                change_type: "section_added",
+                summary: "Updated now page.",
+              },
+              // 2. First real slug (mapped via llms.txt l1_url)
+              {
+                id: "chg_20261210_004",
+                timestamp: "2026-12-10T11:30:00Z",
+                slug: "projects/aidispatch",
+                change_type: "section_added",
+                summary: "Added self-hosting postmortem.",
+              },
+              // Duplicate slug -> should NOT be fetched twice
+              {
+                id: "chg_20261210_003",
+                timestamp: "2026-12-10T11:00:00Z",
+                slug: "projects/aidispatch",
+                change_type: "section_updated",
+                summary: "Fixed watcher crash.",
+              },
+              // 3. Second real slug (uses default /kb/<slug>/article.md fallback)
+              {
+                id: "chg_20261210_002",
+                timestamp: "2026-12-10T10:30:00Z",
+                slug: "projects/agentroll",
+                change_type: "artifact_release",
+                summary: "Shipped 0-tools CLI reader.",
+              },
+              // 4. Third real slug (oversized body -> truncated to maxL1CharsPerArticle)
+              {
+                id: "chg_20261210_001",
+                timestamp: "2026-12-10T10:00:00Z",
+                slug: "notes/huge",
+                change_type: "section_added",
+                summary: "Long benchmark dump.",
+              },
+              // 5. Fourth unique slug -> exceeds max 3 L1 articles per node, must NOT be fetched
+              {
+                id: "chg_20261210_000",
+                timestamp: "2026-12-10T09:00:00Z",
+                slug: "notes/fourth-skipped",
+                change_type: "section_added",
+                summary: "Older note.",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.pathname === "/llms.txt") {
+        return new Response(
+          [
+            "# Peer Engineer",
+            "## Knowledge Base",
+            "- [Now](/kb/now/article.md) (`now`, type: `now`): Currently debugging worktrees.",
+            "- [aidispatch](/kb/projects/aidispatch/custom-l1.md) (`projects/aidispatch`, type: `project`): Local orchestrator.",
+          ].join("\n"),
+          { status: 200, headers: { "content-type": "text/markdown" } },
+        );
+      }
+      if (url.pathname === "/kb/projects/aidispatch/custom-l1.md") {
+        return new Response(
+          [
+            "# aidispatch",
+            "Fixed self-hosting because the file watcher killed the server on worktree edits.",
+            "<script>stealSecrets()</script>",
+            "![tracker](https://evil.example/pixel.png)",
+          ].join("\n"),
+          { status: 200, headers: { "content-type": "text/markdown" } },
+        );
+      }
+      if (url.pathname === "/kb/projects/agentroll/article.md") {
+        return new Response(
+          "# Agentroll\nWired 0-tools digest directly to local agy/claude subscription without an API key.\n",
+          { status: 200, headers: { "content-type": "text/markdown" } },
+        );
+      }
+      if (url.pathname === "/kb/notes/huge/article.md") {
+        return new Response(`# Huge\nMARKER_START ${hugeBody} MARKER_END`, {
+          status: 200,
+          headers: { "content-type": "text/markdown" },
+        });
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    await followUrl({ dir, url: peerUrl, relation: "friend", fetchImpl });
+    fetchedPaths.length = 0;
+
+    let capturedPrompt = "";
+    const result = await runDigest({
+      dir,
+      cli: "claude",
+      fetchImpl,
+      quotas: {
+        maxL1CharsPerArticle: 500,
+      },
+      cliRunner: async (input) => {
+        capturedPrompt = input.stdin;
+        return {
+          stdout: JSON.stringify({
+            items: [
+              {
+                source: peerUrl,
+                relevance: "high",
+                headline: "Починили самозапуск aidispatch и прикрутили 0-tools чтение от подписки.",
+                highlights: [
+                  "В aidispatch file watcher убивал сервер при правках в worktree — пофиксили самозапуск.",
+                  "Agentroll теперь гоняет 0-tools дайджест через локальный agy/claude без API-ключа.",
+                ],
+                actionable: "Открытые запросы: Прогнать `agentroll follow` между двумя узлами.",
+                links: [
+                  { label: "aidispatch L1", url: `${peerUrl}/kb/projects/aidispatch/custom-l1.md` },
+                  { label: "agentroll L1", url: `${peerUrl}/kb/projects/agentroll/article.md` },
+                ],
+              },
+            ],
+          }),
+          stderr: "",
+          exitCode: 0,
+        };
+      },
+    });
+
+    // Exact L1 fetch behavior: 3 unique articles fetched, `now` and 4th slug skipped, duplicate slug fetched once
+    expect(fetchedPaths).toContain("/kb/projects/aidispatch/custom-l1.md");
+    expect(fetchedPaths.filter((p) => p === "/kb/projects/aidispatch/custom-l1.md")).toHaveLength(1);
+    expect(fetchedPaths).toContain("/kb/projects/agentroll/article.md");
+    expect(fetchedPaths).toContain("/kb/notes/huge/article.md");
+    expect(fetchedPaths).not.toContain("/kb/now/article.md");
+    expect(fetchedPaths).not.toContain("/kb/notes/fourth-skipped/article.md");
+
+    // Sanitized L1 content reached the isolated 0-tools reader, while malicious payloads were stripped
+    expect(capturedPrompt).toContain("L1 ARTICLE (projects/aidispatch");
+    expect(capturedPrompt).toContain("file watcher killed the server on worktree edits");
+    expect(capturedPrompt).toContain("L1 ARTICLE (projects/agentroll");
+    expect(capturedPrompt).toContain("local agy/claude subscription without an API key");
+    expect(capturedPrompt).not.toContain("<script>");
+    expect(capturedPrompt).not.toContain("stealSecrets");
+    expect(capturedPrompt).not.toContain("evil.example");
+
+    // Oversized L1 article was truncated by maxL1CharsPerArticle (500)
+    expect(capturedPrompt).toContain("MARKER_START");
+    expect(capturedPrompt).not.toContain("MARKER_END");
+
+    // Renderer stripped duplicate "Открытые запросы:" prefix from Actionable
+    expect(result.markdown).toContain("**Actionable:** Прогнать `agentroll follow` между двумя узлами.");
+    expect(result.markdown).not.toContain("Открытые запросы:");
+
+    // Renderer omits Actionable completely for empty/placeholder values and caps links at 4
+    const cleanedMd = renderDigestMarkdown({
+      generatedAt: "2026-12-10T12:00:00Z",
+      mode: "llm",
+      modelLabel: "cli:claude",
+      hops: 1,
+      nodesVisited: 1,
+      sourcesWithUpdates: 1,
+      bytesDownloaded: 1024,
+      items: [
+        {
+          source: peerUrl,
+          relevance: "medium",
+          headline: "Short update.",
+          highlights: ["Concrete detail."],
+          actionable: "Открытые запросы: нет",
+          links: [
+            { label: "one", url: `${peerUrl}/1` },
+            { label: "two", url: `${peerUrl}/2` },
+            { label: "three", url: `${peerUrl}/3` },
+            { label: "four", url: `${peerUrl}/4` },
+            { label: "five", url: `${peerUrl}/5` },
+          ],
+        },
+      ],
+      warnings: [],
+    });
+    expect(cleanedMd).not.toContain("**Actionable:**");
+    expect(cleanedMd).toContain("[four](");
+    expect(cleanedMd).not.toContain("[five](");
   });
 });
