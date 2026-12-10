@@ -39,6 +39,8 @@ const INTERNAL_ASSET_PATHS = new Set([
   "/taste.md",
 ]);
 const SHORT_CACHE_PATHS = new Set([
+  "/",
+  "/index.html",
   "/.well-known/agent.json",
   "/llms.txt",
   "/index.json",
@@ -77,6 +79,9 @@ function errorResponse(
 
 function resolveContentType(pathname: string): string | null {
   const lower = pathname.toLowerCase();
+  if (lower === "/" || lower.endsWith(".html") || lower.endsWith(".htm")) {
+    return "text/html; charset=utf-8";
+  }
   if (lower.endsWith(".md") || lower === "/llms.txt" || lower === "/llms-full.txt") {
     return "text/markdown; charset=utf-8";
   }
@@ -262,7 +267,15 @@ async function handleStaticAsset(
     return errorResponse(404, "not_found", "Resource not found");
   }
 
-  const assetRes = await env.ASSETS.fetch(request);
+  let assetRes = await env.ASSETS.fetch(request);
+  if (pathname === "/" && assetRes.status === 404) {
+    await assetRes.body?.cancel().catch(() => {});
+    const indexRequest = new Request(new URL("/index.html", request.url), {
+      method: request.method,
+      headers: request.headers,
+    });
+    assetRes = await env.ASSETS.fetch(indexRequest);
+  }
   const headers = new Headers(assetRes.headers);
   headers.set("x-content-type-options", "nosniff");
 

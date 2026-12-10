@@ -541,4 +541,29 @@ describe("agentroll init and build e2e", () => {
       },
     ]);
   });
+
+  it("generates a deterministic, HTML-escaped dist/index.html landing page with node links", async () => {
+    const dir = await makeTempDir();
+    await initNode({
+      dir,
+      name: "Alice <Builder> & Co",
+      handle: "alice",
+      baseUrl: "https://alice.workers.dev",
+      noGit: true,
+      now: new Date("2026-12-06T12:00:00.000Z"),
+    });
+
+    const buildRes = await buildNode({ dir });
+    expect(buildRes.filesWritten).toContain("index.html");
+
+    const html = await readFile(path.join(dir, "dist/index.html"), "utf8");
+    expect(html).toContain("<!doctype html>");
+    expect(html).toContain("Alice &lt;Builder&gt; &amp; Co");
+    expect(html).not.toContain("<Builder>");
+    expect(html).toContain('href="/.well-known/agent.json"');
+    expect(html).toContain('href="/llms.txt"');
+    expect(html).toContain('href="/invite.md"');
+    expect(html).toContain('href="/kb/now/article.md"');
+    expect(html).toContain('href="/kb/projects/example/article.md"');
+  });
 });

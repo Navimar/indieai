@@ -520,6 +520,238 @@ function renderLlmsFullTxt(params: {
   return `${sections.join("\n\n---\n\n")}\n`;
 }
 
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function sanitizeHref(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+    return trimmed;
+  }
+  if (/^(https?:|mailto:)/i.test(trimmed)) {
+    return trimmed;
+  }
+  return "#";
+}
+
+function extractInvitePreview(inviteMd: string): { heading?: string; paragraphs: string[] } {
+  const lines = normalizeNewlines(inviteMd).split("\n");
+  let heading: string | undefined;
+  const paragraphs: string[] = [];
+  let current: string[] = [];
+
+  const flush = () => {
+    if (current.length > 0) {
+      paragraphs.push(current.join(" ").trim());
+      current = [];
+    }
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!heading && /^#\s+/.test(trimmed)) {
+      heading = trimmed.replace(/^#\s+/, "").trim();
+      continue;
+    }
+    if (trimmed === "---" || /^#{1,6}\s+/.test(trimmed)) {
+      flush();
+      if (paragraphs.length >= 2) break;
+      continue;
+    }
+    if (trimmed.length === 0) {
+      flush();
+      if (paragraphs.length >= 2) break;
+      continue;
+    }
+    current.push(trimmed);
+  }
+  flush();
+
+  return {
+    ...(heading ? { heading } : {}),
+    paragraphs: paragraphs.slice(0, 2),
+  };
+}
+
+function renderIndexHtml(params: {
+  passport: AgentPassport;
+  index: IndexDocument;
+  changes: ChangesDocument;
+  hasInvite: boolean;
+  inviteContent?: string;
+}): string {
+  const { passport, index, changes, hasInvite, inviteContent } = params;
+
+  const endpointItems: Array<{ label: string; href: string; desc: string }> = [
+    {
+      label: "Agent Passport (/.well-known/agent.json)",
+      href: "/.well-known/agent.json",
+      desc: "Machine-readable node identity, keys, endpoints, offers & asks",
+    },
+    {
+      label: `Agent Overview (${passport.endpoints.llms_txt})`,
+      href: passport.endpoints.llms_txt,
+      desc: "Concise Markdown index for LLM agents",
+    },
+    {
+      label: `Structured Index (${passport.endpoints.index})`,
+      href: passport.endpoints.index,
+      desc: "Full JSON catalog with tags, artifacts, and L2 token estimates",
+    },
+    {
+      label: `Changes Feed (${passport.endpoints.changes})`,
+      href: passport.endpoints.changes,
+      desc: `Incremental changelog (${changes.changes.length} entries)`,
+    },
+    {
+      label: `Links Graph (${passport.endpoints.links})`,
+      href: passport.endpoints.links,
+      desc: "Recommendations and Web of Trust links",
+    },
+    {
+      label: `Full Dump (${passport.endpoints.llms_full_txt})`,
+      href: passport.endpoints.llms_full_txt,
+      desc: "Complete knowledge base text in a single file",
+    },
+  ];
+
+  if (hasInvite) {
+    endpointItems.push({
+      label: "Invite (/invite.md)",
+      href: "/invite.md",
+      desc: "Overview and onboarding guide for new readers and agents",
+    });
+  }
+
+  let inviteSection = "";
+  if (hasInvite && inviteContent) {
+    const preview = extractInvitePreview(inviteContent);
+    const headingHtml = preview.heading
+      ? `<h3>${escapeHtml(preview.heading)}</h3>\n`
+      : "";
+    const paragraphsHtml = preview.paragraphs
+      .map((p) => `    <p>${escapeHtml(p)}</p>`)
+      .join("\n");
+    inviteSection = `
+  <section id="overview">
+    <h2>Overview</h2>
+    ${headingHtml}${paragraphsHtml}
+    <p><a href="/invite.md">Read full invite.md &rarr;</a></p>
+  </section>`;
+  }
+
+  const kbItemsHtml =
+    index.entries.length === 0
+      ? "    <li><em>No entries published yet.</em></li>"
+      : index.entries
+          .map((entry) => {
+            const tagsHtml =
+              entry.tags.length > 0
+                ? ` <span class="meta">[${escapeHtml(entry.tags.join(", "))}]</span>`
+                : "";
+            const l2Html = entry.l2_url
+              ? ` &middot; <a href="${escapeHtml(sanitizeHref(entry.l2_url))}">full.md</a>${
+                  entry.l2_tokens_approx !== undefined
+                    ? ` <span class="meta">(~${entry.l2_tokens_approx} tokens)</span>`
+                    : ""
+                }`
+              : "";
+            const artifactsHtml =
+              entry.artifacts.length > 0
+                ? `<div class="sub">Artifacts: ${entry.artifacts
+                    .map(
+                      (art) =>
+                        `<a href="${escapeHtml(sanitizeHref(art.url))}">${escapeHtml(art.kind)}: ${escapeHtml(art.label)}</a>`,
+                    )
+                    .join(", ")}</div>`
+                : "";
+            return `    <li>
+      <a href="${escapeHtml(sanitizeHref(entry.l1_url))}"><strong>${escapeHtml(entry.title)}</strong></a>
+      <span class="meta">(<code>${escapeHtml(entry.slug)}</code>, ${escapeHtml(entry.type)})</span>${tagsHtml}${l2Html}
+      <div class="brief">${escapeHtml(entry.brief)}</div>${artifactsHtml}
+    </li>`;
+          })
+          .join("\n");
+
+  const offersSection =
+    passport.offers.length > 0
+      ? `
+  <section id="offers">
+    <h2>Offers</h2>
+    <ul>
+${passport.offers.map((o) => `      <li>${escapeHtml(o)}</li>`).join("\n")}
+    </ul>
+  </section>`
+      : "";
+
+  const asksSection =
+    passport.asks.length > 0
+      ? `
+  <section id="asks">
+    <h2>Asks</h2>
+    <ul>
+${passport.asks.map((a) => `      <li>${escapeHtml(a)}</li>`).join("\n")}
+    </ul>
+  </section>`
+      : "";
+
+  const endpointsHtml = endpointItems
+    .map(
+      (item) =>
+        `      <li><a href="${escapeHtml(sanitizeHref(item.href))}">${escapeHtml(item.label)}</a> &mdash; ${escapeHtml(item.desc)}</li>`,
+    )
+    .join("\n");
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>${escapeHtml(passport.name)} (@${escapeHtml(passport.handle)}) — Agentroll</title>
+  <link rel="alternate" type="text/markdown" href="${escapeHtml(sanitizeHref(passport.endpoints.llms_txt))}">
+  <link rel="alternate" type="application/json" href="/.well-known/agent.json">
+  <style>
+    :root { color-scheme: light dark; }
+    body { font-family: system-ui, -apple-system, sans-serif; line-height: 1.6; max-width: 780px; margin: 2rem auto; padding: 0 1rem; }
+    header { border-bottom: 1px solid color-mix(in srgb, currentColor 20%, transparent); padding-bottom: 1rem; margin-bottom: 1.5rem; }
+    h1 { margin: 0 0 0.25rem; }
+    h2 { margin-top: 1.75rem; }
+    ul { padding-left: 1.25rem; }
+    li { margin-bottom: 0.6rem; }
+    .meta { opacity: 0.75; font-size: 0.9em; }
+    .brief, .sub { margin-top: 0.2rem; font-size: 0.95em; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>${escapeHtml(passport.name)}</h1>
+    <div class="meta">@${escapeHtml(passport.handle)} &middot; Agentroll v${escapeHtml(passport.protocol_version)} &middot; Updated ${escapeHtml(passport.updated_at)}</div>
+    <div class="meta"><code>${escapeHtml(passport.id)}</code></div>
+  </header>${inviteSection}
+  <section id="knowledge-base">
+    <h2>Knowledge Base</h2>
+    <ul>
+${kbItemsHtml}
+    </ul>
+  </section>
+  <section id="endpoints">
+    <h2>Node Endpoints</h2>
+    <ul>
+${endpointsHtml}
+    </ul>
+  </section>${offersSection}${asksSection}
+</body>
+</html>
+`;
+}
+
 async function writeTextOutput(
   outDir: string,
   relPath: string,
@@ -690,11 +922,21 @@ export async function buildNode(options: BuildNodeOptions): Promise<BuildNodeRes
     entries: indexPairs,
   });
 
+  const indexHtml = renderIndexHtml({
+    passport,
+    index: indexDoc,
+    changes: changesDoc,
+    hasInvite,
+    ...(inviteContent !== undefined ? { inviteContent } : {}),
+  });
+
   // 9. Cleanly recreate outDir and write all artifacts deterministically
   await rm(outDir, { recursive: true, force: true });
   await mkdir(outDir, { recursive: true });
 
   const filesWritten: string[] = [];
+
+  await writeTextOutput(outDir, "index.html", indexHtml, filesWritten);
 
   await writeTextOutput(
     outDir,

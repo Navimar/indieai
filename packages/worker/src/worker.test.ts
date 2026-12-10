@@ -199,6 +199,7 @@ async function setupFixture(options?: {
   };
 
   const assetFiles: Record<string, string> = {
+    "/index.html": "<!doctype html><html><head><title>Igor</title></head><body><h1>Igor</h1></body></html>\n",
     "/.well-known/agent.json": JSON.stringify({ protocol_version: PROTOCOL_VERSION }),
     "/llms.txt": "# Igor's KB\n\n- /kb/projects/my-game/article.md\n",
     "/llms-full.txt": "# Full dump\n",
@@ -256,6 +257,16 @@ describe("Cloudflare Worker v0.1", () => {
       const { worker, env } = await setupFixture();
 
       const cases: Array<{ path: string; contentType: string; cacheControl: string }> = [
+        {
+          path: "/",
+          contentType: "text/html; charset=utf-8",
+          cacheControl: "public, max-age=60, s-maxage=300",
+        },
+        {
+          path: "/index.html",
+          contentType: "text/html; charset=utf-8",
+          cacheControl: "public, max-age=60, s-maxage=300",
+        },
         {
           path: "/.well-known/agent.json",
           contentType: "application/json; charset=utf-8",
@@ -325,6 +336,16 @@ describe("Cloudflare Worker v0.1", () => {
       expect(headRes.status).toBe(200);
       expect(headRes.headers.get("content-type")).toBe("text/markdown; charset=utf-8");
       expect(await headRes.text()).toBe("");
+
+      // HEAD / resolves to index.html with text/html and empty body
+      const rootHeadRes = await worker.fetch(
+        new Request("https://igor.workers.dev/", { method: "HEAD" }),
+        env,
+      );
+      expect(rootHeadRes.status).toBe(200);
+      expect(rootHeadRes.headers.get("content-type")).toBe("text/html; charset=utf-8");
+      expect(rootHeadRes.headers.get("cache-control")).toBe("public, max-age=60, s-maxage=300");
+      expect(await rootHeadRes.text()).toBe("");
     });
 
     it("blocks public access to internal trust snapshots and private paths", async () => {
