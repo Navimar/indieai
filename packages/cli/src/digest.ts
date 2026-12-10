@@ -376,6 +376,38 @@ export function filterChangesSince(
   return selected;
 }
 
+function selectUpdatedL1Slugs(
+  newChanges: readonly ChangeEntry[],
+  llmsText: string,
+  l1UrlMap: ReadonlyMap<string, string>,
+  maxArticles: number,
+): string[] {
+  if (maxArticles <= 0 || newChanges.length === 0) {
+    return [];
+  }
+  const hasNowInLlms = isNowCoveredInLlmsTxt(llmsText, l1UrlMap);
+  const seenSlugs = new Set<string>();
+  const selected: string[] = [];
+
+  for (const ch of newChanges) {
+    if (seenSlugs.has(ch.slug)) {
+      continue;
+    }
+    seenSlugs.add(ch.slug);
+    if (ch.change_type === "section_removed") {
+      continue;
+    }
+    if (ch.slug === "now" && hasNowInLlms) {
+      continue;
+    }
+    selected.push(ch.slug);
+    if (selected.length >= maxArticles) {
+      break;
+    }
+  }
+  return selected;
+}
+
 function extractTasteKeywords(tasteProfile: string): string[] {
   const stopWords = new Set([
     "the",
@@ -408,7 +440,9 @@ function extractTasteKeywords(tasteProfile: string): string[] {
     "дайджесте",
   ]);
 
-  const excludeMarkerIdx = tasteProfile.search(/##\s*(?:hard filter|жёстко отсекать|exclude)/i);
+  const excludeMarkerIdx = tasteProfile.search(
+    /##\s*(?:hard filter|жёстко отсекать|exclude|what annoys|что бесит|skip|не интересно)/i,
+  );
   const positiveText =
     excludeMarkerIdx >= 0 ? tasteProfile.slice(0, excludeMarkerIdx) : tasteProfile;
 
@@ -961,25 +995,14 @@ export async function runDigest(options: DigestOptions): Promise<DigestResult> {
         hop: target.hop,
       };
 
-      // 5. Fetch L1 article.md for up to maxL1ArticlesPerNode freshest unique updated slugs
+      // 5. Fetch and deterministically sanitize L1 article.md for up to maxL1ArticlesPerNode freshest unique updated slugs
       const l1UrlMap = extractL1UrlMapFromLlmsTxt(llmsText);
-      const hasNowInLlms = isNowCoveredInLlmsTxt(llmsText, l1UrlMap);
-      const l1SlugsToFetch: string[] = [];
-      const seenSlugs = new Set<string>();
-      for (const ch of newChanges) {
-        if (l1SlugsToFetch.length >= maxL1ArticlesPerNode) {
-          break;
-        }
-        if (seenSlugs.has(ch.slug)) {
-          continue;
-        }
-        if (ch.slug === "now" && hasNowInLlms) {
-          seenSlugs.add(ch.slug);
-          continue;
-        }
-        seenSlugs.add(ch.slug);
-        l1SlugsToFetch.push(ch.slug);
-      }
+      const l1SlugsToFetch = selectUpdatedL1Slugs(
+        newChanges,
+        llmsText,
+        l1UrlMap,
+        maxL1ArticlesPerNode,
+      );
 
       const l1Sections: string[] = [];
       for (const slug of l1SlugsToFetch) {
@@ -1010,12 +1033,12 @@ export async function runDigest(options: DigestOptions): Promise<DigestResult> {
           );
         }
       }
+      if (l1Sections.length > 0) {
+        rawSections.push(...l1Sections);
+      }
       if (llmsText.trim().length > 0) {
         rawSections.push("LLMS.TXT OVERVIEW:");
         rawSections.push(llmsText);
-      }
-      if (l1Sections.length > 0) {
-        rawSections.push(...l1Sections);
       }
 
       const sanitizedBlock = sanitizeExternalBlock(
