@@ -670,13 +670,20 @@ describe("agentroll init and build e2e", () => {
     expect(html).toContain('<span class="prompt-caret">▸</span>');
     expect(html).not.toContain("<Builder>");
 
-    // Interactive prompt block & copy buttons
-    expect(html).toContain("// FEED THIS NODE TO YOUR AGENT");
+    // Hero-CTA prompt block, copy buttons & preview divider
+    expect(html).toContain('<div class="connect-badge">START HERE</div>');
+    expect(html).toContain('<h2 class="connect-heading">This node is built for your AI agent</h2>');
+    expect(html).toContain("No need to read everything manually");
+    expect(html).toContain("PROMPT ▸");
+    expect(html).toContain('data-copy-prompt-frame="agent-prompt"');
     expect(html).toContain('id="agent-prompt"');
     expect(html).toContain("https://alice.workers.dev");
-    expect(html).toContain("[ COPY PROMPT ]");
-    expect(html).toContain("[ COPY URL ]");
-    expect(html).toContain("[ COPIED ]");
+    expect(html).toContain("[ COPY PROMPT FOR AGENT ]");
+    expect(html).toContain("[ Copy URL ]");
+    expect(html).toContain("[ COPIED ✓ ]");
+    expect(html).toContain("BELOW: WHAT YOUR AGENT WILL READ (NODE PREVIEW)");
+    expect(html).toContain('class="preview-divider"');
+    expect(html).toContain("panel-preview");
 
     // Collapsed <details> with all protocol endpoints & full ed25519 ID (not in header)
     expect(html).toContain('<details id="endpoints" class="endpoints-details">');
@@ -773,7 +780,13 @@ describe("agentroll init and build e2e", () => {
     expect(html).toContain('<span class="hero-tagline">Живые личные базы знаний</span>');
     expect(html).not.toContain('<h3 class="overview-heading">');
     expect(html).not.toContain("#ff2a6d");
-    expect(html).toContain("// ПЕРЕДАЙ ЭТОТ УЗЕЛ СВОЕМУ АГЕНТУ");
+    expect(html).toContain('<div class="connect-badge">ГЛАВНОЕ ДЕЙСТВИЕ</div>');
+    expect(html).toContain('<h2 class="connect-heading">Этот сайт сделан для твоего ИИ-агента</h2>');
+    expect(html).toContain("Не нужно разбирать всё вручную");
+    expect(html).toContain("[ СКОПИРОВАТЬ ПРОМПТ ДЛЯ АГЕНТА ]");
+    expect(html).toContain("[ Скопировать URL ]");
+    expect(html).toContain("[ СКОПИРОВАНО ✓ ]");
+    expect(html).toContain("НИЖЕ: ЧТО ПРОЧИТАЕТ ТВОЙ АГЕНТ (ПРЕДПРОСМОТР УЗЛА)");
     expect(html).toContain("// СЕЙЧАС");
     expect(html).toContain("// БАЗА ЗНАНИЙ");
     expect(html).toContain("// ЧЕМ ПОМОГУ");

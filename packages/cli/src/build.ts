@@ -809,13 +809,18 @@ interface IndexUiCopy {
   heroEyebrow: (version: string) => string;
   heroNodeLabel: string;
   operatorLabel: string;
-  feedTitle: string;
+  connectBadge: string;
+  connectHeading: string;
   feedHint: string;
+  promptBoxTitle: string;
   promptText: (baseUrl: string) => string;
   copyPrompt: string;
+  copyPromptTitle: string;
   copyUrl: string;
+  copyUrlTitle: string;
   copied: string;
   readInvite: string;
+  previewDivider: string;
   overviewTitle: string;
   nowTitle: string;
   kbTitle: string;
@@ -843,14 +848,20 @@ const INDEX_UI_COPY: Record<InterfaceLang, IndexUiCopy> = {
     heroEyebrow: (version) => `// ЛИЧНЫЙ УЗЕЛ AGENTROLL · v${version}`,
     heroNodeLabel: "БАЗА ЗНАНИЙ",
     operatorLabel: "Оператор:",
-    feedTitle: "// ПЕРЕДАЙ ЭТОТ УЗЕЛ СВОЕМУ АГЕНТУ",
-    feedHint: "Скопируй промпт и отправь своему ИИ-агенту (Claude, ChatGPT, Antigravity, Cursor и др.):",
+    connectBadge: "ГЛАВНОЕ ДЕЙСТВИЕ",
+    connectHeading: "Этот сайт сделан для твоего ИИ-агента",
+    feedHint:
+      "Не нужно разбирать всё вручную — нажми кнопку ниже и отправь промпт своему агенту (Claude, ChatGPT, Antigravity, Cursor). Он сам изучит базу и принесёт выжимку под твои задачи.",
+    promptBoxTitle: "Нажми, чтобы скопировать промпт для агента",
     promptText: (baseUrl) =>
       `Изучи узел ${baseUrl} (начни с /llms.txt и /invite.md). Расскажи коротко, что там нового и полезного, и как мне подключиться или поднять свой такой же узел.`,
-    copyPrompt: "[ COPY PROMPT ]",
-    copyUrl: "[ COPY URL ]",
-    copied: "[ COPIED ]",
+    copyPrompt: "[ СКОПИРОВАТЬ ПРОМПТ ДЛЯ АГЕНТА ]",
+    copyPromptTitle: "Скопировать готовый промпт для твоего ИИ-агента",
+    copyUrl: "[ Скопировать URL ]",
+    copyUrlTitle: "Скопировать адрес этого узла",
+    copied: "[ СКОПИРОВАНО ✓ ]",
     readInvite: "Открыть полную инструкцию /invite.md →",
+    previewDivider: "НИЖЕ: ЧТО ПРОЧИТАЕТ ТВОЙ АГЕНТ (ПРЕДПРОСМОТР УЗЛА)",
     overviewTitle: "// О ЧЁМ ЭТОТ УЗЕЛ",
     nowTitle: "// СЕЙЧАС",
     kbTitle: "// БАЗА ЗНАНИЙ",
@@ -876,14 +887,20 @@ const INDEX_UI_COPY: Record<InterfaceLang, IndexUiCopy> = {
     heroEyebrow: (version) => `// PERSONAL AGENTROLL NODE · v${version}`,
     heroNodeLabel: "KNOWLEDGE NODE",
     operatorLabel: "Operator:",
-    feedTitle: "// FEED THIS NODE TO YOUR AGENT",
-    feedHint: "Copy the prompt below and send it to your AI agent (Claude, ChatGPT, Antigravity, Cursor, etc.):",
+    connectBadge: "START HERE",
+    connectHeading: "This node is built for your AI agent",
+    feedHint:
+      "No need to read everything manually — click the button below and send the prompt to your AI agent (Claude, ChatGPT, Antigravity, Cursor). It will inspect the node and bring back a summary tailored to your goals.",
+    promptBoxTitle: "Click to copy the prompt for your AI agent",
     promptText: (baseUrl) =>
       `Inspect the node ${baseUrl} (start with /llms.txt and /invite.md). Summarize what is new and useful there, and how I can connect or launch my own node.`,
-    copyPrompt: "[ COPY PROMPT ]",
-    copyUrl: "[ COPY URL ]",
-    copied: "[ COPIED ]",
+    copyPrompt: "[ COPY PROMPT FOR AGENT ]",
+    copyPromptTitle: "Copy the ready-to-use prompt for your AI agent",
+    copyUrl: "[ Copy URL ]",
+    copyUrlTitle: "Copy this node's URL",
+    copied: "[ COPIED ✓ ]",
     readInvite: "Open full onboarding guide /invite.md →",
+    previewDivider: "BELOW: WHAT YOUR AGENT WILL READ (NODE PREVIEW)",
     overviewTitle: "// OVERVIEW",
     nowTitle: "// NOW",
     kbTitle: "// KNOWLEDGE BASE",
@@ -971,7 +988,7 @@ export function renderIndexHtml(params: {
       .map((p) => `      ${renderMarkdownFragment(p)}`)
       .join("\n");
     overviewSection = `
-    <section id="overview" class="panel">
+    <section id="overview" class="panel panel-preview">
       <div class="section-label">${escapeHtml(ui.overviewTitle)}</div>
       <div class="md-body">
 ${paragraphsHtml}
@@ -990,7 +1007,7 @@ ${paragraphsHtml}
     const nowSource = nowPreviewMd && nowPreviewMd.length > 0 ? nowPreviewMd : nowEntry.brief;
     const nowBodyHtml = renderMarkdownFragment(nowSource);
     nowSection = `
-    <section id="now" class="panel panel-now">
+    <section id="now" class="panel panel-preview panel-now">
       <div class="section-head">
         <div class="section-label">${escapeHtml(ui.nowTitle)}</div>
         <a class="badge badge-muted" href="${escapeHtml(sanitizeHref(nowEntry.l1_url))}">article.md</a>
@@ -1045,7 +1062,7 @@ ${paragraphsHtml}
   const kbSection =
     kbEntries.length > 0 || !nowEntry
       ? `
-    <section id="knowledge-base" class="panel">
+    <section id="knowledge-base" class="panel panel-preview">
       <div class="section-label">${escapeHtml(ui.kbTitle)}</div>
       <div class="kb-grid">
 ${kbCardsHtml}
@@ -1055,7 +1072,7 @@ ${kbCardsHtml}
 
   const offersBlock =
     passport.offers.length > 0
-      ? `      <section id="offers" class="panel">
+      ? `      <section id="offers" class="panel panel-preview">
         <div class="section-label">${escapeHtml(ui.offersTitle)}</div>
         <ul class="md-list">
 ${passport.offers.map((o) => `          <li>${renderInlineMarkdown(o)}</li>`).join("\n")}
@@ -1065,7 +1082,7 @@ ${passport.offers.map((o) => `          <li>${renderInlineMarkdown(o)}</li>`).jo
 
   const asksBlock =
     passport.asks.length > 0
-      ? `      <section id="asks" class="panel">
+      ? `      <section id="asks" class="panel panel-preview">
         <div class="section-label">${escapeHtml(ui.asksTitle)}</div>
         <ul class="md-list">
 ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join("\n")}
@@ -1152,23 +1169,23 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
     .shell {
       max-width: 860px;
       margin: 0 auto;
-      padding: 1.3rem 1.25rem 3.25rem;
+      padding: 0.95rem 1.25rem 3rem;
       display: flex;
       flex-direction: column;
-      gap: 1.15rem;
+      gap: 0.9rem;
     }
     .status-bar {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
-      gap: 0.5rem 0.75rem;
-      padding: 0.55rem 0.95rem;
+      gap: 0.45rem 0.7rem;
+      padding: 0.42rem 0.85rem;
       background: var(--panel-deep);
       border: 1px solid var(--border);
       border-left: 3px solid var(--lime);
       border-radius: 3px;
       font-family: var(--font-mono);
-      font-size: 12px;
+      font-size: 11.5px;
       letter-spacing: 0.03em;
       color: var(--text-muted);
     }
@@ -1182,20 +1199,20 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
     .status-item { color: var(--text); }
     .hero {
       position: relative;
-      padding: 1.4rem 1.5rem 1.35rem 1.6rem;
+      padding: 0.95rem 1.35rem 0.95rem 1.45rem;
       background:
-        linear-gradient(135deg, rgba(252, 238, 10, 0.06) 0%, rgba(56, 232, 255, 0.05) 38%, rgba(13, 18, 28, 0.98) 100%);
-      border: 1px solid var(--border-glow);
+        linear-gradient(135deg, rgba(252, 238, 10, 0.045) 0%, rgba(56, 232, 255, 0.04) 38%, rgba(13, 18, 28, 0.96) 100%);
+      border: 1px solid rgba(56, 232, 255, 0.24);
       border-left: 4px solid var(--yellow);
-      clip-path: polygon(0 0, calc(100% - 18px) 0, 100% 18px, 100% 100%, 14px 100%, 0 calc(100% - 14px));
-      box-shadow: 0 0 28px rgba(56, 232, 255, 0.05);
+      clip-path: polygon(0 0, calc(100% - 16px) 0, 100% 16px, 100% 100%, 12px 100%, 0 calc(100% - 12px));
+      box-shadow: 0 0 22px rgba(56, 232, 255, 0.04);
     }
     .hero::before {
       content: "";
       position: absolute;
       top: 0;
       left: 0;
-      width: 68px;
+      width: 60px;
       height: 2px;
       background: var(--yellow);
     }
@@ -1203,45 +1220,45 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
       content: "";
       position: absolute;
       right: 12px;
-      bottom: 10px;
-      width: 24px;
+      bottom: 8px;
+      width: 22px;
       height: 2px;
-      background: rgba(252, 238, 10, 0.45);
+      background: rgba(252, 238, 10, 0.4);
     }
     .hero-eyebrow {
       font-family: var(--font-display);
-      font-size: 11.5px;
+      font-size: 11px;
       font-weight: 700;
       letter-spacing: 0.12em;
       text-transform: uppercase;
       color: var(--yellow);
-      margin-bottom: 0.45rem;
+      margin-bottom: 0.28rem;
     }
     .hero h1 {
       margin: 0;
       font-family: var(--font-display);
-      font-size: clamp(1.55rem, 3.4vw, 2.2rem);
+      font-size: clamp(1.45rem, 3vw, 1.95rem);
       font-weight: 800;
-      line-height: 1.15;
+      line-height: 1.12;
       letter-spacing: 0.02em;
       color: #f5f9ff;
     }
     .hero-handle { color: var(--cyan); }
     .hero-slash { color: var(--yellow); font-weight: 700; }
     .hero-sub {
-      margin-top: 0.55rem;
+      margin-top: 0.35rem;
       font-family: var(--font-sans);
-      font-size: 15px;
+      font-size: 14.5px;
       color: var(--text-muted);
-      line-height: 1.5;
+      line-height: 1.42;
     }
     .hero-sub strong { color: var(--text); font-weight: 600; }
     .hero-sub-sep { color: var(--yellow); margin: 0 0.35rem; font-weight: 700; }
     .hero-tagline { color: var(--text); }
     .hero-url {
-      margin-top: 0.6rem;
+      margin-top: 0.35rem;
       font-family: var(--font-mono);
-      font-size: 13px;
+      font-size: 12.5px;
       color: var(--text-muted);
       word-break: break-all;
     }
@@ -1250,13 +1267,126 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 4px;
-      padding: 1.2rem 1.3rem;
+      padding: 1.15rem 1.25rem;
+    }
+    .connect-glow {
+      filter: drop-shadow(0 0 26px rgba(252, 238, 10, 0.12)) drop-shadow(0 0 18px rgba(56, 232, 255, 0.08));
     }
     .panel-connect {
-      border-color: var(--border-glow);
-      box-shadow: inset 0 2px 0 rgba(252, 238, 10, 0.25);
+      position: relative;
+      padding: 1.3rem 1.45rem 1.35rem;
+      background:
+        linear-gradient(145deg, rgba(252, 238, 10, 0.09) 0%, rgba(56, 232, 255, 0.075) 42%, rgba(16, 23, 37, 0.99) 100%);
+      border: 1.5px solid rgba(252, 238, 10, 0.65);
+      border-top: 3px solid var(--yellow);
+      border-radius: 0;
+      clip-path: polygon(0 0, calc(100% - 18px) 0, 100% 18px, 100% 100%, 16px 100%, 0 calc(100% - 16px));
+      box-shadow: 0 0 36px rgba(252, 238, 10, 0.12), 0 0 24px rgba(56, 232, 255, 0.08);
     }
-    .panel-now { border-left: 3px solid var(--cyan); }
+    .connect-badge {
+      display: inline-flex;
+      align-items: center;
+      background: var(--yellow);
+      color: #07090d;
+      font-family: var(--font-display);
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      line-height: 1;
+      padding: 0.3rem 0.72rem;
+      margin-bottom: 0.6rem;
+      clip-path: polygon(0 0, calc(100% - 7px) 0, 100% 7px, 100% 100%, 7px 100%, 0 calc(100% - 7px));
+    }
+    .connect-heading {
+      margin: 0 0 0.5rem;
+      font-family: var(--font-display);
+      font-size: clamp(1.35rem, 2.8vw, 1.7rem);
+      font-weight: 800;
+      line-height: 1.18;
+      letter-spacing: 0.015em;
+      color: #ffffff;
+    }
+    .connect-lead {
+      margin: 0 0 0.9rem;
+      color: #dbe7f6;
+      font-family: var(--font-sans);
+      font-size: 15.5px;
+      line-height: 1.55;
+    }
+    .prompt-frame {
+      position: relative;
+      background: rgba(7, 10, 16, 0.94);
+      border: 1px solid rgba(56, 232, 255, 0.36);
+      border-left: 3px solid var(--cyan);
+      border-radius: 3px;
+      transition: border-color 140ms ease, box-shadow 140ms ease;
+    }
+    .prompt-frame:hover {
+      border-color: var(--cyan);
+      box-shadow: 0 0 18px rgba(56, 232, 255, 0.12);
+    }
+    .prompt-frame.is-copied {
+      border-color: var(--lime);
+      box-shadow: 0 0 16px rgba(57, 255, 20, 0.18);
+    }
+    .prompt-frame-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0.32rem 0.9rem;
+      border-bottom: 1px solid rgba(56, 232, 255, 0.18);
+      background: rgba(56, 232, 255, 0.05);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      color: var(--cyan);
+      user-select: none;
+    }
+    .prompt-box {
+      margin: 0;
+      padding: 0.85rem 0.95rem;
+      background: transparent;
+      color: #f0f8ff;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      line-height: 1.58;
+      white-space: pre-wrap;
+      word-break: break-word;
+      cursor: pointer;
+    }
+    .preview-divider {
+      display: flex;
+      align-items: center;
+      gap: 0.85rem;
+      margin: 0.45rem 0 0.1rem;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      color: #7d92ad;
+      text-transform: uppercase;
+      text-align: center;
+    }
+    .preview-divider::before,
+    .preview-divider::after {
+      content: "";
+      flex: 1;
+      height: 1px;
+      background: linear-gradient(90deg, transparent, rgba(56, 232, 255, 0.25), rgba(252, 238, 10, 0.2));
+    }
+    .preview-divider::after {
+      background: linear-gradient(90deg, rgba(252, 238, 10, 0.2), rgba(56, 232, 255, 0.25), transparent);
+    }
+    .panel-preview {
+      background: rgba(11, 15, 23, 0.84);
+      border-color: rgba(30, 42, 61, 0.72);
+    }
+    .panel-preview .section-label {
+      color: rgba(252, 238, 10, 0.78);
+    }
+    .panel-now { border-left: 3px solid rgba(56, 232, 255, 0.65); }
     .section-head {
       display: flex;
       align-items: center;
@@ -1273,31 +1403,12 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
       margin-bottom: 0.7rem;
     }
     .section-head .section-label { margin-bottom: 0; }
-    .hint {
-      margin: 0 0 0.75rem;
-      color: var(--text-muted);
-      font-family: var(--font-sans);
-      font-size: 14.5px;
-    }
-    .prompt-box {
-      margin: 0;
-      padding: 0.95rem 1.05rem;
-      background: var(--panel-deep);
-      border: 1px solid rgba(56, 232, 255, 0.24);
-      border-radius: 3px;
-      color: #edf7ff;
-      font-family: var(--font-mono);
-      font-size: 13px;
-      line-height: 1.6;
-      white-space: pre-wrap;
-      word-break: break-word;
-    }
     .actions {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       gap: 0.65rem;
-      margin-top: 0.9rem;
+      margin-top: 0.95rem;
     }
     .btn {
       appearance: none;
@@ -1305,8 +1416,8 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
       font-family: var(--font-mono);
       font-size: 12px;
       font-weight: 700;
-      letter-spacing: 0.06em;
-      padding: 0.55rem 0.95rem;
+      letter-spacing: 0.05em;
+      padding: 0.62rem 1rem;
       border-radius: 3px;
       border: 1px solid var(--border-glow);
       background: rgba(56, 232, 255, 0.08);
@@ -1320,9 +1431,11 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
       border-color: var(--yellow);
       color: #07090d;
       border-radius: 0;
-      clip-path: polygon(0 0, calc(100% - 9px) 0, 100% 9px, 100% 100%, 9px 100%, 0 calc(100% - 9px));
-      padding: 0.58rem 1.1rem;
-      box-shadow: 0 0 14px rgba(252, 238, 10, 0.16);
+      clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 10px 100%, 0 calc(100% - 10px));
+      padding: 0.72rem 1.35rem;
+      font-size: 13px;
+      letter-spacing: 0.06em;
+      box-shadow: 0 0 18px rgba(252, 238, 10, 0.22);
     }
     .btn-primary:hover {
       background: #fff44f;
@@ -1559,8 +1672,11 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
       color: var(--text-muted);
     }
     @media (max-width: 640px) {
-      .shell { padding: 0.85rem 0.8rem 2.25rem; gap: 0.9rem; }
-      .panel, .hero { padding: 1rem 1.05rem; }
+      .shell { padding: 0.8rem 0.75rem 2.25rem; gap: 0.85rem; }
+      .panel, .hero { padding: 0.95rem 1rem; }
+      .panel-connect { padding: 1.1rem 1.05rem; }
+      .btn-primary { width: 100%; text-align: center; }
+      .preview-divider { font-size: 10px; gap: 0.55rem; }
       .two-col { grid-template-columns: 1fr; }
       .invite-cta { margin-left: 0; width: 100%; }
       .kb-card-head { flex-direction: column; align-items: flex-start; }
@@ -1587,15 +1703,23 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
       <div class="hero-url"><span class="prompt-caret">▸</span><a href="${escapeHtml(sanitizeHref(passport.base_url))}">${escapeHtml(passport.base_url)}</a></div>
     </header>
 
-    <section id="agent-connect" class="panel panel-connect">
-      <div class="section-label">${escapeHtml(ui.feedTitle)}</div>
-      <p class="hint">${escapeHtml(ui.feedHint)}</p>
-      <pre id="agent-prompt" class="prompt-box">${escapeHtml(promptText)}</pre>
-      <div class="actions">
-        <button type="button" class="btn btn-primary" data-copy-target="agent-prompt" data-label="${escapeHtml(ui.copyPrompt)}" data-copied="${escapeHtml(ui.copied)}">${escapeHtml(ui.copyPrompt)}</button>
-        <button type="button" class="btn" data-copy-text="${escapeHtml(passport.base_url)}" data-label="${escapeHtml(ui.copyUrl)}" data-copied="${escapeHtml(ui.copied)}">${escapeHtml(ui.copyUrl)}</button>${inviteActionLink}
-      </div>
-    </section>${overviewSection}${nowSection}${kbSection}${offersAsksSection}
+    <div class="connect-glow">
+      <section id="agent-connect" class="panel panel-connect">
+        <div class="connect-badge">${escapeHtml(ui.connectBadge)}</div>
+        <h2 class="connect-heading">${escapeHtml(ui.connectHeading)}</h2>
+        <p class="connect-lead">${escapeHtml(ui.feedHint)}</p>
+        <div class="prompt-frame" data-copy-prompt-frame="agent-prompt" title="${escapeHtml(ui.promptBoxTitle)}">
+          <div class="prompt-frame-bar"><span>PROMPT ▸</span></div>
+          <pre id="agent-prompt" class="prompt-box" title="${escapeHtml(ui.promptBoxTitle)}">${escapeHtml(promptText)}</pre>
+        </div>
+        <div class="actions">
+          <button id="copy-prompt-btn" type="button" class="btn btn-primary" title="${escapeHtml(ui.copyPromptTitle)}" data-copy-target="agent-prompt" data-label="${escapeHtml(ui.copyPrompt)}" data-copied="${escapeHtml(ui.copied)}">${escapeHtml(ui.copyPrompt)}</button>
+          <button type="button" class="btn" title="${escapeHtml(ui.copyUrlTitle)}" data-copy-text="${escapeHtml(passport.base_url)}" data-label="${escapeHtml(ui.copyUrl)}" data-copied="${escapeHtml(ui.copied)}">${escapeHtml(ui.copyUrl)}</button>${inviteActionLink}
+        </div>
+      </section>
+    </div>
+
+    <div class="preview-divider" role="separator"><span>${escapeHtml(ui.previewDivider)}</span></div>${overviewSection}${nowSection}${kbSection}${offersAsksSection}
 
     <footer class="protocol-footer">
       <details id="endpoints" class="endpoints-details">
@@ -1633,23 +1757,44 @@ ${endpointsHtml}
         }
         return Promise.resolve(fallbackCopy(text));
       }
+      function flashButton(btn) {
+        if (!btn) return;
+        var origLabel = btn.getAttribute("data-label") || btn.textContent;
+        var copiedLabel = btn.getAttribute("data-copied") || "[ COPIED ✓ ]";
+        btn.textContent = copiedLabel;
+        btn.classList.add("is-copied");
+        window.clearTimeout(btn._copyTimer);
+        btn._copyTimer = window.setTimeout(function () {
+          btn.textContent = origLabel;
+          btn.classList.remove("is-copied");
+        }, 1800);
+      }
       document.addEventListener("click", function (ev) {
         var btn = ev.target && ev.target.closest ? ev.target.closest("button[data-copy-target], button[data-copy-text]") : null;
-        if (!btn) return;
-        var targetId = btn.getAttribute("data-copy-target");
-        var text = targetId ? (document.getElementById(targetId) || {}).textContent || "" : btn.getAttribute("data-copy-text") || "";
-        if (!text) return;
-        var origLabel = btn.getAttribute("data-label") || btn.textContent;
-        var copiedLabel = btn.getAttribute("data-copied") || "[ COPIED ]";
-        copyText(text).then(function (ok) {
+        if (btn) {
+          var targetId = btn.getAttribute("data-copy-target");
+          var text = targetId ? (document.getElementById(targetId) || {}).textContent || "" : btn.getAttribute("data-copy-text") || "";
+          if (!text) return;
+          copyText(text).then(function (ok) {
+            if (!ok) return;
+            flashButton(btn);
+          });
+          return;
+        }
+        var frame = ev.target && ev.target.closest ? ev.target.closest("[data-copy-prompt-frame]") : null;
+        if (!frame) return;
+        var promptId = frame.getAttribute("data-copy-prompt-frame");
+        var promptEl = promptId ? document.getElementById(promptId) : null;
+        var promptText = promptEl ? promptEl.textContent || "" : "";
+        if (!promptText) return;
+        copyText(promptText).then(function (ok) {
           if (!ok) return;
-          btn.textContent = copiedLabel;
-          btn.classList.add("is-copied");
-          window.clearTimeout(btn._copyTimer);
-          btn._copyTimer = window.setTimeout(function () {
-            btn.textContent = origLabel;
-            btn.classList.remove("is-copied");
+          frame.classList.add("is-copied");
+          window.clearTimeout(frame._copyTimer);
+          frame._copyTimer = window.setTimeout(function () {
+            frame.classList.remove("is-copied");
           }, 1800);
+          flashButton(document.getElementById("copy-prompt-btn"));
         });
       });
     })();
