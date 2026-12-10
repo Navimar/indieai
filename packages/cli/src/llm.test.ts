@@ -1,0 +1,630 @@
+import { access, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import {
+  AgentPassportSchema,
+  PROTOCOL_VERSION,
+  formatAgentId,
+  generateSerializedEd25519KeyPair,
+  generateSerializedX25519KeyPair,
+} from "@agentroll/protocol";
+import { afterEach, describe, expect, it } from "vitest";
+import { runCli } from "./cli.js";
+import { runDigest } from "./digest.js";
+import { followUrl } from "./follow.js";
+import { initNode } from "./init.js";
+import {
+  AGY_ISOLATED_SETTINGS,
+  DIGEST_LLM_OUTPUT_JSON_SCHEMA,
+  ISOLATED_SYSTEM_PROMPT,
+  parseAndValidateDigestOutput,
+  resolveDigestReader,
+  runIsolatedCliDigest,
+  type CliReaderRunInput,
+  type LlmCliProvider,
+} from "./llm.js";
+import { sanitizeExternalBlock } from "./sanitizer.js";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix = "agentroll-llm-test-"): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+async function pathExists(targetPath: string): Promise<boolean> {
+  try {
+    await access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+const SAMPLE_BLOCK = sanitizeExternalBlock(
+  "Released Agentroll v0.2 with subscription 0-tools CLI reader.",
+  {
+    url: "https://vasya.workers.dev",
+    pubkey: `ed25519:${"ab".repeat(32)}`,
+    kind: "agent-node",
+    verified: true,
+    relation: "friend",
+    hop: 1,
+  },
+);
+
+const VALID_DIGEST_JSON = JSON.stringify({
+  items: [
+    {
+      source: `https://vasya.workers.dev (ed25519:${"ab".repeat(32)})`,
+      relevance: "high",
+      summary: "Vasya released Agentroll v0.2 with a subscription 0-tools CLI reader.",
+      links: ["https://vasya.workers.dev/kb/projects/agentroll/article.md"],
+    },
+  ],
+});
+
+describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => {
+  it("invokes agy with strict 0-tools isolation flags, all 7 deny classes, JSON schema, and empty temp cwd cleaned up in finally", async () => {
+    const captured: Array<{ input: CliReaderRunInput; cwdEntries: string[] }> = [];
+
+    const out = await runIsolatedCliDigest({
+      tasteProfile: "# Interests\n- Agent harnesses and local CLI security",
+      blocks: [SAMPLE_BLOCK],
+      config: { cli: "agy", model: "gemini-2.5-pro" },
+      env: { PATH: "/usr/bin:/bin", HOME: "/tmp/fake-home" },
+      runner: async (input) => {
+        const cwdEntries = await readdir(input.cwd);
+        captured.push({ input, cwdEntries });
+        return { stdout: VALID_DIGEST_JSON, stderr: "", exitCode: 0 };
+      },
+    });
+
+    expect(out.items).toHaveLength(1);
+    expect(out.items[0]?.relevance).toBe("high");
+    expect(captured).toHaveLength(1);
+
+    const call = captured[0]!;
+    expect(call.input.command).toBe("agy");
+
+    // Empty mkdtemp directory inside os.tmpdir(), deleted after execution
+    const resolvedTmp = path.resolve(os.tmpdir());
+    expect(path.resolve(call.input.cwd).startsWith(resolvedTmp)).toBe(true);
+    expect(call.cwdEntries).toEqual([]);
+    expect(await pathExists(call.input.cwd)).toBe(false);
+
+    // Exact isolation flags for agy
+    const { args } = call.input;
+    expect(args).toContain("-p");
+    expect(args).toContain("--disable-slash-commands");
+    expect(args).toContain("--sandbox");
+
+    const outputFormatIdx = args.indexOf("--output-format");
+    expect(outputFormatIdx).toBeGreaterThanOrEqual(0);
+    expect(args[outputFormatIdx + 1]).toBe("text");
+
+    const schemaIdx = args.indexOf("--json-schema");
+    expect(schemaIdx).toBeGreaterThanOrEqual(0);
+    expect(JSON.parse(args[schemaIdx + 1]!)).toEqual(DIGEST_LLM_OUTPUT_JSON_SCHEMA);
+
+    const settingsIdx = args.indexOf("--settings");
+    expect(settingsIdx).toBeGreaterThanOrEqual(0);
+    const parsedSettings = JSON.parse(args[settingsIdx + 1]!) as typeof AGY_ISOLATED_SETTINGS;
+    expect(parsedSettings).toEqual({
+      toolPermission: "strict",
+      allowNonWorkspaceAccess: false,
+      enableTerminalSandbox: true,
+      permissions: {
+        deny: [
+          "read_file(*)",
+          "write_file(*)",
+          "command(*)",
+          "read_url(*)",
+          "execute_url(*)",
+          "download_url(*)",
+          "mcp(*)",
+        ],
+      },
+    });
+    expect(parsedSettings.permissions.deny).toHaveLength(7);
+
+    const modelIdx = args.indexOf("--model");
+    expect(modelIdx).toBeGreaterThanOrEqual(0);
+    expect(args[modelIdx + 1]).toBe("gemini-2.5-pro");
+
+    // Sanitized prompt delivered via stdin
+    expect(call.input.stdin).toContain(ISOLATED_SYSTEM_PROMPT);
+    expect(call.input.stdin).toContain("<taste_profile>");
+    expect(call.input.stdin).toContain("Agent harnesses and local CLI security");
+    expect(call.input.stdin).toContain("Released Agentroll v0.2");
+  });
+
+  it("omits --model for agy when no model is explicitly specified and cleans up temp cwd on runner failure", async () => {
+    let seenArgs: string[] = [];
+    let seenCwd = "";
+
+    await expect(
+      runIsolatedCliDigest({
+        tasteProfile: "Security",
+        blocks: [SAMPLE_BLOCK],
+        config: { cli: "agy" },
+        runner: async (input) => {
+          seenArgs = input.args;
+          seenCwd = input.cwd;
+          return { stdout: "", stderr: "auth expired", exitCode: 1 };
+        },
+      }),
+    ).rejects.toThrow(/CLI reader "agy" failed with exit code 1: auth expired/);
+
+    expect(seenArgs).not.toContain("--model");
+    expect(seenCwd).not.toBe("");
+    expect(await pathExists(seenCwd)).toBe(false);
+  });
+
+  it("invokes claude with strict 0-tools flags, empty temp cwd, and strips ANTHROPIC_API_KEY for OAuth subscription", async () => {
+    let seenInput: CliReaderRunInput | undefined;
+    let cwdEntries: string[] = ["sentinel"];
+
+    const out = await runIsolatedCliDigest({
+      tasteProfile: "Systems programming",
+      blocks: [SAMPLE_BLOCK],
+      config: { cli: "claude" },
+      env: {
+        PATH: "/usr/bin:/bin",
+        HOME: "/tmp/fake-home",
+        ANTHROPIC_API_KEY: "sk-ant-should-not-leak-to-claude-cli",
+      },
+      runner: async (input) => {
+        seenInput = input;
+        cwdEntries = await readdir(input.cwd);
+        return { stdout: VALID_DIGEST_JSON, stderr: "", exitCode: 0 };
+      },
+    });
+
+    expect(out.items).toHaveLength(1);
+    expect(seenInput).toBeDefined();
+    expect(seenInput!.command).toBe("claude");
+    expect(cwdEntries).toEqual([]);
+    expect(await pathExists(seenInput!.cwd)).toBe(false);
+
+    expect(seenInput!.args).toEqual([
+      "-p",
+      "--tools",
+      "",
+      "--strict-mcp-config",
+      "--no-session-persistence",
+      "--permission-mode",
+      "dontAsk",
+      "--output-format",
+      "text",
+      "--system-prompt",
+      ISOLATED_SYSTEM_PROMPT,
+    ]);
+
+    // ANTHROPIC_API_KEY must be stripped so Claude Code uses OAuth subscription
+    expect(seenInput!.env.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(seenInput!.env.HOME).toBe("/tmp/fake-home");
+
+    // Stdin carries only the user prompt (system prompt is in --system-prompt)
+    expect(seenInput!.stdin).toContain("<taste_profile>");
+    expect(seenInput!.stdin).toContain("Systems programming");
+    expect(seenInput!.stdin).not.toContain("You are an isolated, read-only digest summarizer");
+  });
+
+  it("invokes codex with read-only sandbox flags and empty temp cwd", async () => {
+    const calls: CliReaderRunInput[] = [];
+
+    await runIsolatedCliDigest({
+      tasteProfile: "Rust",
+      blocks: [SAMPLE_BLOCK],
+      config: { cli: "codex" },
+      runner: async (input) => {
+        calls.push(input);
+        return { stdout: VALID_DIGEST_JSON, stderr: "", exitCode: 0 };
+      },
+    });
+
+    await runIsolatedCliDigest({
+      tasteProfile: "Rust",
+      blocks: [SAMPLE_BLOCK],
+      config: { cli: "codex", model: "o4-mini" },
+      runner: async (input) => {
+        calls.push(input);
+        return { stdout: VALID_DIGEST_JSON, stderr: "", exitCode: 0 };
+      },
+    });
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.command).toBe("codex");
+    expect(calls[0]!.args).toEqual([
+      "exec",
+      "--sandbox",
+      "read-only",
+      "--skip-git-repo-check",
+      "-",
+    ]);
+    expect(calls[1]!.args).toEqual([
+      "exec",
+      "--sandbox",
+      "read-only",
+      "--skip-git-repo-check",
+      "--model",
+      "o4-mini",
+      "-",
+    ]);
+    expect(await pathExists(calls[0]!.cwd)).toBe(false);
+    expect(await pathExists(calls[1]!.cwd)).toBe(false);
+  });
+
+  it("enforces auto-selection priority: explicit --cli / env > HTTP API key > PATH (agy -> claude -> codex) > no-llm fallback", async () => {
+    const makeChecker = (available: readonly LlmCliProvider[]) => {
+      const checkedOrder: LlmCliProvider[] = [];
+      const check = async (cmd: LlmCliProvider) => {
+        checkedOrder.push(cmd);
+        return available.includes(cmd);
+      };
+      return { check, checkedOrder };
+    };
+
+    // 1. Explicit --cli overrides HTTP API key
+    const explicitCli = await resolveDigestReader({
+      cli: "claude",
+      model: "sonnet",
+      env: { OPENAI_API_KEY: "sk-test", AGENTROLL_LLM_CLI: "codex" },
+      checkCliCommand: makeChecker(["agy", "claude", "codex"]).check,
+    });
+    expect(explicitCli).toEqual({
+      kind: "cli",
+      config: { cli: "claude", model: "sonnet" },
+      source: "explicit",
+    });
+
+    // 1b. Explicit AGENTROLL_LLM_CLI overrides HTTP API key
+    const envCli = await resolveDigestReader({
+      env: { AGENTROLL_LLM_CLI: "codex", OPENAI_API_KEY: "sk-test" },
+      checkCliCommand: makeChecker(["agy"]).check,
+    });
+    expect(envCli).toEqual({
+      kind: "cli",
+      config: { cli: "codex" },
+      source: "explicit",
+    });
+
+    // 2. Without explicit CLI, HTTP API key wins over PATH auto-detect
+    const apiChecker = makeChecker(["agy", "claude", "codex"]);
+    const apiMode = await resolveDigestReader({
+      env: { OPENAI_API_KEY: "sk-test" },
+      checkCliCommand: apiChecker.check,
+    });
+    expect(apiMode.kind).toBe("http");
+    if (apiMode.kind === "http") {
+      expect(apiMode.config.provider).toBe("openai");
+    }
+    expect(apiChecker.checkedOrder).toEqual([]);
+
+    // 3a. PATH auto-detect picks agy first when all three exist
+    const allChecker = makeChecker(["agy", "claude", "codex"]);
+    const autoAgy = await resolveDigestReader({
+      env: {},
+      checkCliCommand: allChecker.check,
+    });
+    expect(autoAgy).toEqual({
+      kind: "cli",
+      config: { cli: "agy" },
+      source: "auto-detect",
+    });
+    expect(allChecker.checkedOrder).toEqual(["agy"]);
+
+    // 3b. PATH auto-detect falls through agy -> claude
+    const claudeChecker = makeChecker(["claude", "codex"]);
+    const autoClaude = await resolveDigestReader({
+      env: {},
+      checkCliCommand: claudeChecker.check,
+    });
+    expect(autoClaude).toEqual({
+      kind: "cli",
+      config: { cli: "claude" },
+      source: "auto-detect",
+    });
+    expect(claudeChecker.checkedOrder).toEqual(["agy", "claude"]);
+
+    // 3c. PATH auto-detect falls through agy -> claude -> codex
+    const codexChecker = makeChecker(["codex"]);
+    const autoCodex = await resolveDigestReader({
+      env: {},
+      checkCliCommand: codexChecker.check,
+    });
+    expect(autoCodex).toEqual({
+      kind: "cli",
+      config: { cli: "codex" },
+      source: "auto-detect",
+    });
+    expect(codexChecker.checkedOrder).toEqual(["agy", "claude", "codex"]);
+
+    // 4. Nothing available -> no-llm fallback with clear reason
+    const noneChecker = makeChecker([]);
+    const fallback = await resolveDigestReader({
+      env: {},
+      checkCliCommand: noneChecker.check,
+    });
+    expect(fallback.kind).toBe("no-llm");
+    if (fallback.kind === "no-llm") {
+      expect(fallback.fallbackReason).toMatch(/falling back to deterministic --no-llm/i);
+    }
+    expect(noneChecker.checkedOrder).toEqual(["agy", "claude", "codex"]);
+
+    // 5. --no-llm short-circuits everything with no fallback warning
+    const explicitNoLlm = await resolveDigestReader({
+      noLlm: true,
+      cli: "agy",
+      env: { OPENAI_API_KEY: "sk-test" },
+      checkCliCommand: makeChecker(["agy"]).check,
+    });
+    expect(explicitNoLlm).toEqual({ kind: "no-llm" });
+  });
+
+  it("strictly validates CLI JSON output via parseAndValidateDigestOutput and post-sanitizes content", () => {
+    // Accepts fenced JSON and post-sanitizes HTML / external images / duplicate links
+    const parsed = parseAndValidateDigestOutput(
+      [
+        "```json",
+        JSON.stringify({
+          items: [
+            {
+              source: "https://vasya.workers.dev",
+              relevance: "medium",
+              summary: "Update note <script>alert(1)</script> ![leak](https://evil.example/x.png)",
+              links: [
+                "https://vasya.workers.dev/kb/a/article.md",
+                "https://vasya.workers.dev/kb/a/article.md",
+              ],
+            },
+          ],
+        }),
+        "```",
+      ].join("\n"),
+    );
+    expect(parsed.items).toHaveLength(1);
+    expect(parsed.items[0]!.summary).not.toContain("<script>");
+    expect(parsed.items[0]!.summary).not.toContain("evil.example");
+    expect(parsed.items[0]!.links).toEqual(["https://vasya.workers.dev/kb/a/article.md"]);
+
+    // Rejects non-JSON text
+    expect(() => parseAndValidateDigestOutput("Sorry, I cannot comply.")).toThrow(
+      /did not return valid JSON/i,
+    );
+
+    // Rejects unexpected extra fields (.strict())
+    expect(() =>
+      parseAndValidateDigestOutput(JSON.stringify({ items: [], extra: true })),
+    ).toThrow(/failed schema validation/i);
+
+    // Rejects invalid relevance enum
+    expect(() =>
+      parseAndValidateDigestOutput(
+        JSON.stringify({
+          items: [
+            {
+              source: "https://vasya.workers.dev",
+              relevance: "urgent",
+              summary: "Test",
+              links: [],
+            },
+          ],
+        }),
+      ),
+    ).toThrow(/failed schema validation/i);
+
+    // Rejects non-http(s) URL in links
+    expect(() =>
+      parseAndValidateDigestOutput(
+        JSON.stringify({
+          items: [
+            {
+              source: "https://vasya.workers.dev",
+              relevance: "low",
+              summary: "Test",
+              links: ["javascript:alert(1)"],
+            },
+          ],
+        }),
+      ),
+    ).toThrow(/failed schema validation/i);
+  });
+
+  it("runs agentroll digest end-to-end via CLI auto-detect (agy) and falls back cleanly to --no-llm with stderr notice when nothing is configured", async () => {
+    const dir = await makeTempDir();
+    await initNode({ dir, name: "Igor", handle: "igor", noGit: true });
+
+    const ed = await generateSerializedEd25519KeyPair();
+    const x = await generateSerializedX25519KeyPair();
+    const friendId = formatAgentId(ed.publicKey);
+    const friendUrl = "https://friend.workers.dev";
+
+    const passport = AgentPassportSchema.parse({
+      protocol_version: PROTOCOL_VERSION,
+      id: friendId,
+      name: "Friend",
+      handle: "friend",
+      base_url: friendUrl,
+      moved_to: null,
+      keys: { signing_ed25519: ed.publicKey, encryption_x25519: x.publicKey },
+      endpoints: {
+        llms_txt: "/llms.txt",
+        llms_full_txt: "/llms-full.txt",
+        index: "/index.json",
+        changes: "/changes.json",
+        links: "/links.json",
+        comments: "/kb/<slug>/comments",
+        inbox: "/inbox",
+        mentions: "/mentions",
+        challenge: "/challenge",
+      },
+      anti_spam: {
+        trusted_hops: 2,
+        stranger_policy: "captcha",
+        supported_challenges: ["hashcash-sha256-v1"],
+      },
+      offers: [],
+      asks: [],
+      updated_at: "2026-12-10T10:00:00Z",
+    });
+
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = new URL(typeof input === "string" ? input : input.toString());
+      if (url.pathname === "/.well-known/agent.json") {
+        return new Response(JSON.stringify(passport), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.pathname === "/changes.json") {
+        return new Response(
+          JSON.stringify({
+            cursor: "chg_20261210_001",
+            changes: [
+              {
+                id: "chg_20261210_001",
+                timestamp: "2026-12-10T10:00:00Z",
+                slug: "notes/cli-reader",
+                change_type: "section_added",
+                summary: "Published subscription CLI reader benchmarks.",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.pathname === "/llms.txt") {
+        return new Response("# Friend\nCLI reader benchmarks.\n", {
+          status: 200,
+          headers: { "content-type": "text/markdown" },
+        });
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    await followUrl({ dir, url: friendUrl, relation: "friend", fetchImpl });
+
+    // 1. Auto-detects agy in PATH via runCli without any API key
+    const cliCalls: CliReaderRunInput[] = [];
+    const stdout1: string[] = [];
+    const stderr1: string[] = [];
+    const code1 = await runCli(["digest", dir, "--hops", "1"], {
+      stdout: (m) => stdout1.push(m),
+      stderr: (m) => stderr1.push(m),
+      env: {},
+      fetchImpl,
+      checkCliCommand: async (cmd) => cmd === "agy",
+      cliRunner: async (input) => {
+        cliCalls.push(input);
+        return {
+          stdout: JSON.stringify({
+            items: [
+              {
+                source: `Friend (${friendId})`,
+                relevance: "high",
+                summary: "Friend published subscription CLI reader benchmarks.",
+                links: [`${friendUrl}/kb/notes/cli-reader/article.md`],
+              },
+            ],
+          }),
+          stderr: "",
+          exitCode: 0,
+        };
+      },
+    });
+
+    expect(code1).toBe(0);
+    expect(stderr1).toEqual([]);
+    expect(cliCalls).toHaveLength(1);
+    expect(cliCalls[0]!.command).toBe("agy");
+    expect(stdout1.join("\n")).toContain("cli:agy");
+
+    const digestMd1 = await readFile(path.join(dir, "digest.md"), "utf8");
+    expect(digestMd1).toContain("isolated 0-tools LLM (cli:agy)");
+    expect(digestMd1).toContain("Friend published subscription CLI reader benchmarks.");
+
+    // 2. When neither API key nor any CLI is available, falls back to --no-llm with stderr notice
+    const stderr2: string[] = [];
+    const fallbackResult = await runDigest({
+      dir,
+      since: "2026-01-01T00:00:00Z",
+      env: {},
+      fetchImpl,
+      checkCliCommand: async () => false,
+      stderr: (m) => stderr2.push(m),
+    });
+
+    expect(fallbackResult.mode).toBe("no-llm");
+    expect(fallbackResult.items).toHaveLength(1);
+    expect(stderr2).toHaveLength(1);
+    expect(stderr2[0]).toMatch(/falling back to deterministic --no-llm/i);
+
+    // 3. Explicit --cli claude --model sonnet overrides env API key via runCli
+    const explicitCalls: CliReaderRunInput[] = [];
+    const stdout3: string[] = [];
+    const stderr3: string[] = [];
+    const code3 = await runCli(
+      ["digest", dir, "--since", "2026-01-01T00:00:00Z", "--cli", "claude", "--model", "sonnet"],
+      {
+        stdout: (m) => stdout3.push(m),
+        stderr: (m) => stderr3.push(m),
+        env: { ANTHROPIC_API_KEY: "sk-ant-should-be-stripped" },
+        fetchImpl,
+        cliRunner: async (input) => {
+          explicitCalls.push(input);
+          return {
+            stdout: JSON.stringify({
+              items: [
+                {
+                  source: `Friend (${friendId})`,
+                  relevance: "medium",
+                  summary: "Claude CLI reader summary.",
+                  links: [friendUrl],
+                },
+              ],
+            }),
+            stderr: "",
+            exitCode: 0,
+          };
+        },
+      },
+    );
+
+    expect(code3).toBe(0);
+    expect(stderr3).toEqual([]);
+    expect(explicitCalls).toHaveLength(1);
+    expect(explicitCalls[0]!.command).toBe("claude");
+    expect(explicitCalls[0]!.args).toContain("--model");
+    expect(explicitCalls[0]!.args).toContain("sonnet");
+    expect(explicitCalls[0]!.env.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(stdout3.join("\n")).toContain("cli:claude/sonnet");
+
+    // 4. Invalid --cli flag fails cleanly with non-zero exit code; --help documents --cli & --model
+    const errInvalid: string[] = [];
+    const badCode = await runCli(["digest", dir, "--cli", "invalid-cli"], {
+      stdout: () => {},
+      stderr: (m) => errInvalid.push(m),
+    });
+    expect(badCode).toBe(1);
+    expect(errInvalid.join("\n")).toMatch(/Invalid value for "--cli"/i);
+
+    const helpOut: string[] = [];
+    const helpCode = await runCli(["--help"], {
+      stdout: (m) => helpOut.push(m),
+      stderr: () => {},
+    });
+    expect(helpCode).toBe(0);
+    expect(helpOut.join("\n")).toContain("--cli <mode>");
+    expect(helpOut.join("\n")).toContain("--model <name>");
+  });
+});

@@ -20,11 +20,15 @@ import {
   readResponseTextWithLimit,
 } from "./follow.js";
 import {
-  resolveLlmConfigFromEnv,
+  resolveDigestReader,
+  runIsolatedCliDigest,
   runIsolatedZeroToolsDigest,
+  type CliCommandChecker,
+  type CliReaderRunner,
   type DigestItem,
   type DigestRelevance,
   type IsolatedLlmConfig,
+  type LlmCliOption,
 } from "./llm.js";
 import {
   sanitizeExternalBlock,
@@ -79,10 +83,15 @@ export interface DigestOptions {
   hops?: 1 | 2;
   outPath?: string;
   noLlm?: boolean;
+  cli?: LlmCliOption;
+  model?: string;
   quotas?: DigestQuotas;
   llmConfig?: IsolatedLlmConfig;
   env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
+  cliRunner?: CliReaderRunner;
+  checkCliCommand?: CliCommandChecker;
+  stderr?: (message: string) => void;
   now?: Date;
 }
 
@@ -95,6 +104,7 @@ export interface DigestResult {
   outPath: string;
   statePath: string;
   mode: "llm" | "no-llm";
+  modelLabel?: string;
   hops: 1 | 2;
   nodesVisited: number;
   sourcesWithUpdates: number;
@@ -517,14 +527,19 @@ export async function runDigest(options: DigestOptions): Promise<DigestResult> {
     throw new Error(`maxNodes must be a positive integer, got ${String(maxNodes)}`);
   }
 
-  const llmConfig = options.noLlm
-    ? null
-    : (options.llmConfig ?? resolveLlmConfigFromEnv(options.env ?? process.env));
+  const effectiveEnv = options.env ?? process.env;
+  const resolvedReader = await resolveDigestReader({
+    ...(options.noLlm !== undefined ? { noLlm: options.noLlm } : {}),
+    ...(options.cli !== undefined ? { cli: options.cli } : {}),
+    ...(options.model !== undefined ? { model: options.model } : {}),
+    ...(options.llmConfig !== undefined ? { llmConfig: options.llmConfig } : {}),
+    env: effectiveEnv,
+    ...(options.checkCliCommand !== undefined ? { checkCliCommand: options.checkCliCommand } : {}),
+  });
 
-  if (!options.noLlm && !llmConfig) {
-    throw new Error(
-      "No LLM API key configured for isolated 0-tools digest. Set AGENTROLL_LLM_API_KEY (or OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY), or pass --no-llm for a deterministic 0-token digest.",
-    );
+  if (resolvedReader.kind === "no-llm" && resolvedReader.fallbackReason) {
+    const emitStderr = options.stderr ?? ((msg: string) => console.error(msg));
+    emitStderr(resolvedReader.fallbackReason);
   }
 
   const linksDoc = await readLinksFile(dir);
@@ -843,19 +858,36 @@ export async function runDigest(options: DigestOptions): Promise<DigestResult> {
   let mode: "llm" | "no-llm";
   let modelLabel: string | undefined;
 
-  if (options.noLlm) {
+  if (resolvedReader.kind === "no-llm") {
     mode = "no-llm";
     items = buildDeterministicItems(collected, tasteProfile);
+  } else if (resolvedReader.kind === "cli") {
+    mode = "llm";
+    modelLabel = resolvedReader.config.model
+      ? `cli:${resolvedReader.config.cli}/${resolvedReader.config.model}`
+      : `cli:${resolvedReader.config.cli}`;
+    if (collected.length === 0) {
+      items = [];
+    } else {
+      const cliOutput = await runIsolatedCliDigest({
+        tasteProfile,
+        blocks: collected.map((c) => c.block),
+        config: resolvedReader.config,
+        env: effectiveEnv,
+        ...(options.cliRunner !== undefined ? { runner: options.cliRunner } : {}),
+      });
+      items = cliOutput.items;
+    }
   } else {
     mode = "llm";
-    modelLabel = `${llmConfig!.provider}/${llmConfig!.model}`;
+    modelLabel = `${resolvedReader.config.provider}/${resolvedReader.config.model}`;
     if (collected.length === 0) {
       items = [];
     } else {
       const llmOutput = await runIsolatedZeroToolsDigest({
         tasteProfile,
         blocks: collected.map((c) => c.block),
-        config: llmConfig!,
+        config: resolvedReader.config,
         fetchImpl,
       });
       items = llmOutput.items;
@@ -885,6 +917,7 @@ export async function runDigest(options: DigestOptions): Promise<DigestResult> {
     outPath,
     statePath,
     mode,
+    ...(modelLabel !== undefined ? { modelLabel } : {}),
     hops,
     nodesVisited,
     sourcesWithUpdates: collected.length,

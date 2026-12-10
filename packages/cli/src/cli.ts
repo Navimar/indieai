@@ -10,6 +10,12 @@ import { deployNode, type DeployOptions } from "./deploy.js";
 import { runDigest } from "./digest.js";
 import { followUrl } from "./follow.js";
 import { initNode } from "./init.js";
+import {
+  LlmCliOptionSchema,
+  type CliCommandChecker,
+  type CliReaderRunner,
+  type LlmCliOption,
+} from "./llm.js";
 
 export interface CliIo {
   stdout: (message: string) => void;
@@ -17,6 +23,8 @@ export interface CliIo {
   cwd?: string;
   env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
+  cliRunner?: CliReaderRunner;
+  checkCliCommand?: CliCommandChecker;
   confirmDeploy?: DeployOptions["confirm"];
   runWrangler?: DeployOptions["runWrangler"];
 }
@@ -64,7 +72,9 @@ Commands:
     --since <cursor>      Override starting cursor (id or ISO date)
     --hops <1|2>          Crawl depth across links.json (default: 1)
     --out <path>          Output markdown path (default: <dir>/digest.md)
-    --no-llm              Deterministic 0-token digest without an LLM API key
+    --cli <mode>          Subscription 0-tools CLI: auto | agy | claude | codex (env: AGENTROLL_LLM_CLI)
+    --model <name>        Override model for HTTP LLM or CLI reader (env: AGENTROLL_LLM_MODEL)
+    --no-llm              Deterministic 0-token digest without LLM or local CLI
     --max-nodes <n>       Maximum nodes/sources to visit (default: 50)
     --max-bytes <n>       Maximum total bytes to download (default: 1048576)
 
@@ -259,6 +269,8 @@ function parseDigestArgs(
   hops: 1 | 2;
   outPath?: string;
   noLlm: boolean;
+  cli?: LlmCliOption;
+  model?: string;
   maxNodes?: number;
   maxBytes?: number;
   help: boolean;
@@ -268,6 +280,8 @@ function parseDigestArgs(
   let hops: 1 | 2 = 1;
   let outPath: string | undefined;
   let noLlm = false;
+  let cli: LlmCliOption | undefined;
+  let model: string | undefined;
   let maxNodes: number | undefined;
   let maxBytes: number | undefined;
   let help = false;
@@ -289,6 +303,8 @@ function parseDigestArgs(
       arg === "--dir" ||
       arg === "--hops" ||
       arg === "--out" ||
+      arg === "--cli" ||
+      arg === "--model" ||
       arg === "--max-nodes" ||
       arg === "--max-bytes"
     ) {
@@ -299,7 +315,17 @@ function parseDigestArgs(
       i += 1;
       if (arg === "--dir") dir = value;
       else if (arg === "--out") outPath = value;
-      else if (arg === "--hops") {
+      else if (arg === "--cli") {
+        const parsedCli = LlmCliOptionSchema.safeParse(value.trim().toLowerCase());
+        if (!parsedCli.success) {
+          throw new Error(
+            `Invalid value for "--cli": ${value} (expected: auto, agy, claude, or codex)`,
+          );
+        }
+        cli = parsedCli.data;
+      } else if (arg === "--model") {
+        model = value;
+      } else if (arg === "--hops") {
         const parsedHops = parsePositiveInt(value, "--hops");
         if (parsedHops !== 1 && parsedHops !== 2) {
           throw new Error(`"--hops" must be 1 or 2, got ${value}`);
@@ -329,6 +355,8 @@ function parseDigestArgs(
     hops,
     ...(resolvedOut !== undefined ? { outPath: resolvedOut } : {}),
     noLlm,
+    ...(cli !== undefined ? { cli } : {}),
+    ...(model !== undefined ? { model } : {}),
     ...(maxNodes !== undefined ? { maxNodes } : {}),
     ...(maxBytes !== undefined ? { maxBytes } : {}),
     help,
@@ -561,17 +589,26 @@ export async function runCli(
         hops: parsed.hops,
         ...(parsed.outPath !== undefined ? { outPath: parsed.outPath } : {}),
         noLlm: parsed.noLlm,
+        ...(parsed.cli !== undefined ? { cli: parsed.cli } : {}),
+        ...(parsed.model !== undefined ? { model: parsed.model } : {}),
         quotas: {
           ...(parsed.maxNodes !== undefined ? { maxNodes: parsed.maxNodes } : {}),
           ...(parsed.maxBytes !== undefined ? { maxTotalBytes: parsed.maxBytes } : {}),
         },
         ...(io.env !== undefined ? { env: io.env } : {}),
         ...(io.fetchImpl !== undefined ? { fetchImpl: io.fetchImpl } : {}),
+        ...(io.cliRunner !== undefined ? { cliRunner: io.cliRunner } : {}),
+        ...(io.checkCliCommand !== undefined ? { checkCliCommand: io.checkCliCommand } : {}),
+        stderr: io.stderr,
       });
       io.stdout(
         [
           `Digest written to ${result.outPath}`,
-          `  Mode:     ${result.mode === "llm" ? "isolated 0-tools LLM" : "deterministic (--no-llm)"}`,
+          `  Mode:     ${
+            result.mode === "llm"
+              ? `isolated 0-tools LLM${result.modelLabel ? ` (${result.modelLabel})` : ""}`
+              : "deterministic (--no-llm)"
+          }`,
           `  Hops:     ${result.hops}`,
           `  Scanned:  ${result.nodesVisited} source(s), ${result.sourcesWithUpdates} with updates`,
           `  Items:    ${result.items.length}`,
