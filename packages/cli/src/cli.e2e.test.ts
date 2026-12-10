@@ -20,6 +20,7 @@ import {
 } from "@agentroll/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  DEFAULT_FAVICON_SVG,
   buildNode,
   detectInterfaceLang,
   extractMarkdownHeadingAndBrief,
@@ -851,5 +852,56 @@ describe("agentroll init and build e2e", () => {
         index: { entries: [] },
       }),
     ).toBe("en");
+  });
+
+  it("generates default favicon.svg, links it in index.html, and supports custom favicon.svg / favicon.ico", async () => {
+    const dir = await makeTempDir("agentroll-favicon-");
+    await initNode({
+      dir,
+      name: "Favicon Node",
+      handle: "favicon-node",
+      baseUrl: "https://favicon.example.com",
+    });
+
+    // 1. Default build: generates dist/favicon.svg and links it in <head>
+    const defaultResult = await buildNode({
+      dir,
+      timestamp: "2026-04-06T00:00:00Z",
+    });
+    expect(defaultResult.filesWritten).toContain("favicon.svg");
+    expect(defaultResult.filesWritten).not.toContain("favicon.ico");
+
+    const generatedFavicon = await readFile(path.join(dir, "dist/favicon.svg"), "utf8");
+    expect(generatedFavicon).toBe(DEFAULT_FAVICON_SVG);
+    expect(generatedFavicon).toContain('viewBox="0 0 64 64"');
+    expect(generatedFavicon).toContain("#07090d");
+    expect(generatedFavicon).toContain("#fcee0a");
+    expect(generatedFavicon).toContain("#38e8ff");
+
+    const indexHtml = await readFile(path.join(dir, "dist/index.html"), "utf8");
+    expect(indexHtml).toContain(
+      '<link rel="icon" type="image/svg+xml" href="/favicon.svg" sizes="any">',
+    );
+    expect(indexHtml).toContain('<meta name="theme-color" content="#07090d">');
+    expect(await exists(path.join(dir, "dist/favicon.ico"))).toBe(false);
+
+    // 2. Custom favicon.svg and optional favicon.ico in node root
+    const customSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" fill="#123456"/></svg>\n';
+    const customIco = Buffer.from([0x00, 0x00, 0x01, 0x00, 0x01, 0x00]);
+    await writeFile(path.join(dir, "favicon.svg"), customSvg, "utf8");
+    await writeFile(path.join(dir, "favicon.ico"), customIco);
+
+    const customResult = await buildNode({
+      dir,
+      timestamp: "2026-04-06T00:00:00Z",
+    });
+    expect(customResult.filesWritten).toContain("favicon.svg");
+    expect(customResult.filesWritten).toContain("favicon.ico");
+
+    const copiedSvg = await readFile(path.join(dir, "dist/favicon.svg"), "utf8");
+    expect(copiedSvg).toBe(customSvg);
+
+    const copiedIco = await readFile(path.join(dir, "dist/favicon.ico"));
+    expect(copiedIco.equals(customIco)).toBe(true);
   });
 });

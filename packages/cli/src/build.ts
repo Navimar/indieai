@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   AgentConfigSchema,
@@ -1029,7 +1029,9 @@ ${passport.asks.map((a) => `          <li>${renderInlineMarkdown(a)}</li>`).join
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#07090d">
   <title>@${escapeHtml(passport.handle)} // Agentroll — ${escapeHtml(passport.name)}</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" sizes="any">
   <link rel="alternate" type="text/markdown" href="${escapeHtml(sanitizeHref(passport.endpoints.llms_txt))}">
   <link rel="alternate" type="application/json" href="/.well-known/agent.json">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -1934,6 +1936,14 @@ ${endpointsHtml}
 `;
 }
 
+export const DEFAULT_FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <path d="M3 3H47L61 17V61H17L3 47Z" fill="#07090d" stroke="#1e2a3d" stroke-width="3"/>
+  <path d="M47 3L61 17" stroke="#38e8ff" stroke-width="3" stroke-linecap="square"/>
+  <path d="M15 48L25 16H34L24 48Z" fill="#fcee0a"/>
+  <path d="M30 48L40 16H49L39 48Z" fill="#38e8ff"/>
+</svg>
+`;
+
 async function writeTextOutput(
   outDir: string,
   relPath: string,
@@ -1943,6 +1953,18 @@ async function writeTextOutput(
   const fullPath = path.join(outDir, relPath);
   await mkdir(path.dirname(fullPath), { recursive: true });
   await writeFile(fullPath, content, "utf8");
+  filesWritten.push(toPosix(relPath));
+}
+
+async function copyFileOutput(
+  srcPath: string,
+  outDir: string,
+  relPath: string,
+  filesWritten: string[],
+): Promise<void> {
+  const fullPath = path.join(outDir, relPath);
+  await mkdir(path.dirname(fullPath), { recursive: true });
+  await copyFile(srcPath, fullPath);
   filesWritten.push(toPosix(relPath));
 }
 
@@ -2143,6 +2165,18 @@ export async function buildNode(options: BuildNodeOptions): Promise<BuildNodeRes
   const filesWritten: string[] = [];
 
   await writeTextOutput(outDir, "index.html", indexHtml, filesWritten);
+
+  const customFaviconSvgPath = path.join(dir, "favicon.svg");
+  if (await isFile(customFaviconSvgPath)) {
+    await copyFileOutput(customFaviconSvgPath, outDir, "favicon.svg", filesWritten);
+  } else {
+    await writeTextOutput(outDir, "favicon.svg", DEFAULT_FAVICON_SVG, filesWritten);
+  }
+
+  const customFaviconIcoPath = path.join(dir, "favicon.ico");
+  if (await isFile(customFaviconIcoPath)) {
+    await copyFileOutput(customFaviconIcoPath, outDir, "favicon.ico", filesWritten);
+  }
 
   await writeTextOutput(
     outDir,
