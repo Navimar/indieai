@@ -1,6 +1,8 @@
 # aidispatch / local tooling
 .aitodo/
 .aitodo-data/
+aidispatch.md
+AGENTS.md
 
 # Dependencies & build output
 node_modules/
