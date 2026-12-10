@@ -15,7 +15,6 @@ import { followUrl } from "./follow.js";
 import { initNode } from "./init.js";
 import {
   AGY_ISOLATED_SETTINGS,
-  DIGEST_LLM_OUTPUT_JSON_SCHEMA,
   ISOLATED_SYSTEM_PROMPT,
   parseAndValidateDigestOutput,
   resolveDigestReader,
@@ -73,7 +72,7 @@ const VALID_DIGEST_JSON = JSON.stringify({
 });
 
 describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => {
-  it("invokes agy with strict 0-tools isolation flags, all 7 deny classes, JSON schema, and empty temp cwd cleaned up in finally", async () => {
+  it("invokes agy with strict 0-tools isolation flags, all 7 deny classes, text output without --json-schema, and empty temp cwd cleaned up in finally", async () => {
     const captured: Array<{ input: CliReaderRunInput; cwdEntries: string[] }> = [];
 
     const out = await runIsolatedCliDigest({
@@ -110,10 +109,7 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
     const outputFormatIdx = args.indexOf("--output-format");
     expect(outputFormatIdx).toBeGreaterThanOrEqual(0);
     expect(args[outputFormatIdx + 1]).toBe("text");
-
-    const schemaIdx = args.indexOf("--json-schema");
-    expect(schemaIdx).toBeGreaterThanOrEqual(0);
-    expect(JSON.parse(args[schemaIdx + 1]!)).toEqual(DIGEST_LLM_OUTPUT_JSON_SCHEMA);
+    expect(args).not.toContain("--json-schema");
 
     const settingsIdx = args.indexOf("--settings");
     expect(settingsIdx).toBeGreaterThanOrEqual(0);

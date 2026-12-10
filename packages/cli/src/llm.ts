@@ -663,8 +663,6 @@ export function buildCliReaderInvocation(params: {
       "--sandbox",
       "--output-format",
       "text",
-      "--json-schema",
-      JSON.stringify(DIGEST_LLM_OUTPUT_JSON_SCHEMA),
       "--settings",
       JSON.stringify(AGY_ISOLATED_SETTINGS),
     ];
