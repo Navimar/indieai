@@ -20,7 +20,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "./cli.js";
 import { postComment } from "./comment.js";
 import { deployNode, type WranglerRunInput } from "./deploy.js";
-import { getDigestStatePath, runDigest } from "./digest.js";
+import {
+  formatDigestSourceLabel,
+  formatShortPubkey,
+  getDigestStatePath,
+  renderDigestMarkdown,
+  runDigest,
+} from "./digest.js";
 import { followUrl } from "./follow.js";
 import { initNode } from "./init.js";
 import { loadNodeKeys } from "./keys.js";
@@ -509,7 +515,10 @@ describe("agentroll follow, comment, digest, and deploy integration tests", () =
     const rendered = await readFile(digestOut, "utf8");
     expect(rendered).toContain("Released Godot combat build v0.4");
     expect(rendered).toContain("Published Godot stylized shader breakdown.");
-    expect(rendered).toContain(hop1Node.id);
+    expect(rendered).toContain(`### Vasya (${formatShortPubkey(hop1Node.id)})`);
+    expect(rendered).toContain(`### Katya (${formatShortPubkey(hop2Node.id)})`);
+    expect(rendered).not.toContain(hop1Node.id);
+    expect(rendered).not.toContain(hop2Node.id);
     expect(rendered).not.toContain("<script>");
     expect(rendered).not.toContain("evil.example");
     expect(rendered).not.toContain("\u202E");
@@ -845,5 +854,55 @@ describe("agentroll follow, comment, digest, and deploy integration tests", () =
     expect(dryRun.summary.newChanges.map((c) => c.id)).toEqual(["chg_20261206_099"]);
     expect(dryRun.summary.modifiedFiles).toContain("changes.json");
     expect(dryRun.summary.addedFiles).toEqual([]);
+  });
+
+  it("formats digest.md card headings with human-readable name/note and short pubkey prefix", () => {
+    const fullPubkey = `ed25519:${"9d7f112f".repeat(8)}`;
+    expect(formatShortPubkey(fullPubkey)).toBe("ed25519:9d7f112f…");
+
+    expect(
+      formatDigestSourceLabel({
+        note: "Игорь — Agentroll",
+        name: "Игорь",
+        url: "https://igor-agentroll.custos-limes.workers.dev",
+        pubkey: fullPubkey,
+      }),
+    ).toBe("Игорь — Agentroll (ed25519:9d7f112f…)");
+
+    expect(
+      formatDigestSourceLabel({
+        name: "Alice",
+        url: "https://alice.example",
+        pubkey: fullPubkey,
+      }),
+    ).toBe("Alice (ed25519:9d7f112f…)");
+
+    expect(
+      formatDigestSourceLabel({
+        url: "https://web-source.example/articles/shaders",
+      }),
+    ).toBe("web-source.example");
+
+    const md = renderDigestMarkdown({
+      generatedAt: "2026-12-10T10:00:00.000Z",
+      mode: "llm",
+      modelLabel: "openai/gpt-4o-mini",
+      hops: 1,
+      nodesVisited: 1,
+      sourcesWithUpdates: 1,
+      bytesDownloaded: 512,
+      items: [
+        {
+          source: `Игорь (${fullPubkey})`,
+          relevance: "high",
+          summary: "Deployed Agentroll MVP.",
+          links: ["https://igor-agentroll.custos-limes.workers.dev"],
+        },
+      ],
+      warnings: [],
+    });
+
+    expect(md).toContain("### Игорь (ed25519:9d7f112f…)");
+    expect(md).not.toContain(fullPubkey);
   });
 });

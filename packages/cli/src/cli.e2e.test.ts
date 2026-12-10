@@ -1,4 +1,4 @@
-import { access, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -19,7 +19,7 @@ import {
   serializeChangelogEntry,
 } from "@agentroll/protocol";
 import { afterEach, describe, expect, it } from "vitest";
-import { buildNode } from "./build.js";
+import { buildNode, extractMarkdownHeadingAndBrief } from "./build.js";
 import { runCli } from "./cli.js";
 import { DlpViolationError } from "./dlp.js";
 import { initNode } from "./init.js";
@@ -540,6 +540,77 @@ describe("agentroll init and build e2e", () => {
         args: ["deploy", "--config", wranglerPath],
       },
     ]);
+  });
+
+  it("skips date metadata lines when extracting brief from now.md and updates generated_at/updated_at on file edits", async () => {
+    const parsedRu = extractMarkdownHeadingAndBrief(
+      [
+        "# Сейчас (Now)",
+        "",
+        "Обновлено: 2026-12-10.",
+        "",
+        "## Актуальный фокус",
+        "- Первый живой узел Agentroll задеплоен на Cloudflare Workers.",
+      ].join("\n"),
+    );
+    expect(parsedRu.title).toBe("Сейчас (Now)");
+    expect(parsedRu.brief).toContain("Первый живой узел Agentroll");
+    expect(parsedRu.brief).not.toContain("Обновлено: 2026-12-10");
+
+    const parsedEn = extractMarkdownHeadingAndBrief(
+      [
+        "# Now",
+        "",
+        "_Last updated: 2026-12-10_",
+        "",
+        "Building the v0.1 CLI and testing with early adopters.",
+      ].join("\n"),
+    );
+    expect(parsedEn.brief).toBe("Building the v0.1 CLI and testing with early adopters.");
+
+    const dir = await makeTempDir();
+    await initNode({ dir, handle: "nowcheck", name: "Now Check", noGit: true });
+
+    const nowPath = path.join(dir, "kb", "now.md");
+    await writeFile(
+      nowPath,
+      [
+        "# Сейчас (Now)",
+        "",
+        "Обновлено: 2026-12-10.",
+        "",
+        "## Актуальный фокус",
+        "Полировка CLI и автотестов перед тестом MVP.",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const build1 = await buildNode({ dir });
+    const index1 = IndexSchema.parse(
+      JSON.parse(await readFile(path.join(dir, "dist", "index.json"), "utf8")),
+    );
+    const nowEntry1 = index1.entries.find((e) => e.slug === "now");
+    expect(nowEntry1?.brief).toBe("Полировка CLI и автотестов перед тестом MVP.");
+    expect(nowEntry1?.brief).not.toContain("Обновлено:");
+
+    // Bump kb/now.md mtime into the future and verify generated_at & updated_at advance
+    const futureDate = new Date(Date.parse(build1.buildTimestamp) + 60_000);
+    await utimes(nowPath, futureDate, futureDate);
+
+    const build2 = await buildNode({ dir });
+    const passport2 = AgentPassportSchema.parse(
+      JSON.parse(await readFile(path.join(dir, "dist", ".well-known", "agent.json"), "utf8")),
+    );
+    const index2 = IndexSchema.parse(
+      JSON.parse(await readFile(path.join(dir, "dist", "index.json"), "utf8")),
+    );
+    const nowEntry2 = index2.entries.find((e) => e.slug === "now");
+
+    expect(Date.parse(build2.buildTimestamp)).toBeGreaterThan(Date.parse(build1.buildTimestamp));
+    expect(index2.generated_at).toBe(build2.buildTimestamp);
+    expect(passport2.updated_at).toBe(build2.buildTimestamp);
+    expect(nowEntry2?.updated_at).toBe(build2.buildTimestamp);
   });
 
   it("generates a deterministic, HTML-escaped dist/index.html landing page with node links", async () => {

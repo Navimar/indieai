@@ -119,6 +119,51 @@ interface CollectedSource {
   block: SanitizedBlock;
   newChanges: ChangeEntry[];
   links: string[];
+  displayName?: string;
+}
+
+export function formatShortPubkey(pubkey: string, hexPrefixLen = 8): string {
+  const prefixed = /^([a-z0-9_-]+:)([0-9a-f]{12,})$/i.exec(pubkey.trim());
+  if (prefixed) {
+    return `${prefixed[1]}${prefixed[2]!.slice(0, hexPrefixLen)}…`;
+  }
+  const rawHex = /^[0-9a-f]{12,}$/i.exec(pubkey.trim());
+  if (rawHex) {
+    return `${pubkey.trim().slice(0, hexPrefixLen)}…`;
+  }
+  return pubkey.trim();
+}
+
+function shortenPubkeysInText(text: string, hexPrefixLen = 8): string {
+  return text.replace(
+    /\b([a-z0-9_-]+:)([0-9a-f]{16,})\b/gi,
+    (_match, prefix: string, hex: string) => `${prefix}${hex.slice(0, hexPrefixLen)}…`,
+  );
+}
+
+export function formatDigestSourceLabel(params: {
+  name?: string;
+  note?: string;
+  url: string;
+  pubkey?: string;
+}): string {
+  const cleanNote = params.note ? sanitizeText(params.note, { maxChars: 120 }).content.trim() : "";
+  const cleanName = params.name ? sanitizeText(params.name, { maxChars: 120 }).content.trim() : "";
+
+  let baseLabel = cleanNote || cleanName;
+  if (!baseLabel) {
+    try {
+      const parsed = new URL(params.url);
+      baseLabel = parsed.hostname || params.url;
+    } catch {
+      baseLabel = params.url;
+    }
+  }
+
+  if (params.pubkey) {
+    return `${baseLabel} (${formatShortPubkey(params.pubkey)})`;
+  }
+  return baseLabel;
 }
 
 function sha256(text: string): string {
@@ -307,9 +352,12 @@ function buildDeterministicItems(
         "Source fetched with no structured changelog entries.";
     }
 
-    const sourceLabel = block.source.pubkey
-      ? `${block.source.url} (${block.source.pubkey})`
-      : block.source.url;
+    const sourceLabel = formatDigestSourceLabel({
+      ...(entry.displayName !== undefined ? { name: entry.displayName } : {}),
+      ...(target.note !== undefined ? { note: target.note } : {}),
+      url: block.source.url,
+      ...(block.source.pubkey !== undefined ? { pubkey: block.source.pubkey } : {}),
+    });
 
     return {
       source: sourceLabel,
@@ -385,7 +433,7 @@ export function renderDigestMarkdown(params: {
       lines.push(`## ${group.title}`);
       lines.push("");
       for (const item of groupItems) {
-        lines.push(`### ${item.source}`);
+        lines.push(`### ${shortenPubkeysInText(item.source)}`);
         lines.push(`- **Relevance:** \`${item.relevance}\``);
         lines.push(`- **Summary:** ${item.summary}`);
         if (item.links.length > 0) {
@@ -708,6 +756,7 @@ export async function runDigest(options: DigestOptions): Promise<DigestResult> {
         block: sanitizedBlock,
         newChanges,
         links: candidateLinks,
+        ...(passport?.name ? { displayName: passport.name } : {}),
       });
     } else {
       // Plain web link: try /llms.txt for origin-level URLs, fallback to fetching URL directly

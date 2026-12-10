@@ -60,6 +60,7 @@ interface DiscoveredEntry {
   chapters: ChapterFile[];
   fullMd?: string;
   isTopLevelNow?: boolean;
+  fileUpdatedAt?: string;
 }
 
 function cmpLex(a: string, b: string): number {
@@ -86,6 +87,16 @@ export function estimateTokensApprox(text: string): number {
   const byteLen = Buffer.byteLength(text, "utf8");
   if (byteLen === 0) return 0;
   return Math.max(1, Math.ceil(byteLen / 4));
+}
+
+async function getFileMtimeIso(targetPath: string): Promise<string | undefined> {
+  try {
+    const st = await stat(targetPath);
+    if (!st.isFile()) return undefined;
+    return st.mtime.toISOString();
+  } catch {
+    return undefined;
+  }
 }
 
 async function isFile(targetPath: string): Promise<boolean> {
@@ -161,7 +172,19 @@ function compileFullMarkdown(chapters: readonly ChapterFile[]): string {
   return `${parts.join("\n\n---\n\n")}\n`;
 }
 
-function extractMarkdownHeadingAndBrief(md: string): { title: string; brief: string } {
+function isDateMetadataLine(line: string): boolean {
+  const cleaned = line
+    .replace(/^>+\s*/, "")
+    .replace(/^[*_`~\s]+/, "")
+    .replace(/[*_`~\s]+$/, "")
+    .trim();
+  if (cleaned.length === 0) return false;
+  return /^(?:обновлено|последнее\s+обновление|дата(?:\s+обновления)?|updated|last\s+updated|date)\s*[:—–-]\s*.+$/i.test(
+    cleaned,
+  );
+}
+
+export function extractMarkdownHeadingAndBrief(md: string): { title: string; brief: string } {
   const lines = normalizeNewlines(md).split("\n");
   let title = "Now";
   let foundHeading = false;
@@ -181,6 +204,9 @@ function extractMarkdownHeadingAndBrief(md: string): { title: string; brief: str
     }
     if (/^#{1,6}\s+/.test(trimmed)) {
       if (inParagraph) break;
+      continue;
+    }
+    if (!inParagraph && isDateMetadataLine(trimmed)) {
       continue;
     }
     inParagraph = true;
@@ -240,9 +266,14 @@ async function discoverKbEntries(kbDir: string): Promise<DiscoveredEntry[]> {
         );
       }
 
-      const articleMd = ensureTrailingNewline(
-        await readFile(path.join(currentDir, "article.md"), "utf8"),
-      );
+      const articlePath = path.join(currentDir, "article.md");
+      const metaPath = path.join(currentDir, "meta.json");
+      const articleMd = ensureTrailingNewline(await readFile(articlePath, "utf8"));
+      const entryMtimes: string[] = [];
+      const metaMtime = await getFileMtimeIso(metaPath);
+      if (metaMtime) entryMtimes.push(metaMtime);
+      const articleMtime = await getFileMtimeIso(articlePath);
+      if (articleMtime) entryMtimes.push(articleMtime);
 
       const chapters: ChapterFile[] = [];
       let fullMd: string | undefined;
@@ -254,9 +285,10 @@ async function discoverKbEntries(kbDir: string): Promise<DiscoveredEntry[]> {
         const orderedRelPaths = sortChapterRelPaths(chapterRelPaths);
 
         for (const chRel of orderedRelPaths) {
-          const content = ensureTrailingNewline(
-            await readFile(path.join(fullDir, chRel), "utf8"),
-          );
+          const chPath = path.join(fullDir, chRel);
+          const content = ensureTrailingNewline(await readFile(chPath, "utf8"));
+          const chMtime = await getFileMtimeIso(chPath);
+          if (chMtime) entryMtimes.push(chMtime);
           chapters.push({
             relPath: chRel,
             url: `/kb/${slug}/full/${chRel}`,
@@ -269,9 +301,14 @@ async function discoverKbEntries(kbDir: string): Promise<DiscoveredEntry[]> {
         }
       }
 
-      if (fullMd === undefined && (await isFile(path.join(currentDir, "full.md")))) {
-        fullMd = ensureTrailingNewline(await readFile(path.join(currentDir, "full.md"), "utf8"));
+      const fullMdPath = path.join(currentDir, "full.md");
+      if (fullMd === undefined && (await isFile(fullMdPath))) {
+        fullMd = ensureTrailingNewline(await readFile(fullMdPath, "utf8"));
+        const fullMtime = await getFileMtimeIso(fullMdPath);
+        if (fullMtime) entryMtimes.push(fullMtime);
       }
+
+      const fileUpdatedAt = entryMtimes.length > 0 ? maxIsoTimestamp(entryMtimes) : undefined;
 
       discovered.push({
         slug,
@@ -279,6 +316,7 @@ async function discoverKbEntries(kbDir: string): Promise<DiscoveredEntry[]> {
         articleMd,
         chapters,
         ...(fullMd !== undefined ? { fullMd } : {}),
+        ...(fileUpdatedAt !== undefined ? { fileUpdatedAt } : {}),
       });
       return;
     }
@@ -300,6 +338,7 @@ async function discoverKbEntries(kbDir: string): Promise<DiscoveredEntry[]> {
   const topLevelNowPath = path.join(kbDir, "now.md");
   if (!hasExplicitNow && (await isFile(topLevelNowPath))) {
     const nowContent = ensureTrailingNewline(await readFile(topLevelNowPath, "utf8"));
+    const nowMtime = await getFileMtimeIso(topLevelNowPath);
     const { title, brief } = extractMarkdownHeadingAndBrief(nowContent);
     const synthesizedMeta = KbMetaSchema.parse({
       slug: "now",
@@ -316,6 +355,7 @@ async function discoverKbEntries(kbDir: string): Promise<DiscoveredEntry[]> {
       articleMd: nowContent,
       chapters: [],
       isTopLevelNow: true,
+      ...(nowMtime !== undefined ? { fileUpdatedAt: nowMtime } : {}),
     });
   }
 
@@ -815,7 +855,7 @@ export async function buildNode(options: BuildNodeOptions): Promise<BuildNodeRes
     throw new DlpViolationError(dlpResult.findings);
   }
 
-  // 7. Compute deterministic build timestamp
+  // 7. Compute deterministic build timestamp from metadata and source file mtimes
   let buildTimestamp: string;
   if (options.timestamp !== undefined) {
     const tsCheck = IsoDateTimeSchema.safeParse(options.timestamp);
@@ -827,11 +867,21 @@ export async function buildNode(options: BuildNodeOptions): Promise<BuildNodeRes
     buildTimestamp = tsCheck.data;
   } else {
     const timestampCandidates: string[] = [links.updated_at];
+    for (const sourceFile of [
+      path.join(dir, "agent.config.json"),
+      path.join(dir, "links.json"),
+      path.join(dir, "changelog.jsonl"),
+      ...(hasInvite ? [invitePath] : []),
+    ]) {
+      const mtime = await getFileMtimeIso(sourceFile);
+      if (mtime) timestampCandidates.push(mtime);
+    }
     for (const ch of changelogEntries) {
       timestampCandidates.push(ch.timestamp);
     }
     for (const entry of discoveredEntries) {
       if (entry.meta.updated_at) timestampCandidates.push(entry.meta.updated_at);
+      if (entry.fileUpdatedAt) timestampCandidates.push(entry.fileUpdatedAt);
       for (const art of entry.meta.artifacts) {
         if (art.verified_at) timestampCandidates.push(art.verified_at);
       }
@@ -872,10 +922,17 @@ export async function buildNode(options: BuildNodeOptions): Promise<BuildNodeRes
 
   const indexPairs: Array<{ indexEntry: IndexEntry; discovered: DiscoveredEntry }> =
     discoveredEntries.map((discovered) => {
+      const entryUpdatedCandidates: string[] = [];
+      const latestChangeTs = latestChangeBySlug.get(discovered.slug);
+      if (latestChangeTs) entryUpdatedCandidates.push(latestChangeTs);
+      if (options.timestamp === undefined && discovered.fileUpdatedAt) {
+        entryUpdatedCandidates.push(discovered.fileUpdatedAt);
+      }
       const updatedAt =
         discovered.meta.updated_at ??
-        latestChangeBySlug.get(discovered.slug) ??
-        buildTimestamp;
+        (entryUpdatedCandidates.length > 0
+          ? maxIsoTimestamp(entryUpdatedCandidates)
+          : buildTimestamp);
 
       const indexEntry: IndexEntry = {
         slug: discovered.slug,
