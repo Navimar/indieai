@@ -12,9 +12,11 @@ import { followUrl } from "./follow.js";
 import { initNode } from "./init.js";
 import {
   LlmCliOptionSchema,
+  LlmEffortSchema,
   type CliCommandChecker,
   type CliReaderRunner,
   type LlmCliOption,
+  type LlmEffort,
 } from "./llm.js";
 
 export interface CliIo {
@@ -74,6 +76,7 @@ Commands:
     --out <path>          Output markdown path (default: <dir>/digest.md)
     --cli <mode>          Subscription 0-tools CLI: auto | agy | claude | codex (env: AGENTROLL_LLM_CLI)
     --model <name>        Override model for HTTP LLM or CLI reader (env: AGENTROLL_LLM_MODEL)
+    --effort <level>      Reasoning effort: low | medium | high (default: medium, env: AGENTROLL_LLM_EFFORT)
     --no-llm              Deterministic 0-token digest without LLM or local CLI
     --max-nodes <n>       Maximum nodes/sources to visit (default: 50)
     --max-bytes <n>       Maximum total bytes to download (default: 1048576)
@@ -271,6 +274,7 @@ function parseDigestArgs(
   noLlm: boolean;
   cli?: LlmCliOption;
   model?: string;
+  effort?: LlmEffort;
   maxNodes?: number;
   maxBytes?: number;
   help: boolean;
@@ -282,6 +286,7 @@ function parseDigestArgs(
   let noLlm = false;
   let cli: LlmCliOption | undefined;
   let model: string | undefined;
+  let effort: LlmEffort | undefined;
   let maxNodes: number | undefined;
   let maxBytes: number | undefined;
   let help = false;
@@ -305,6 +310,7 @@ function parseDigestArgs(
       arg === "--out" ||
       arg === "--cli" ||
       arg === "--model" ||
+      arg === "--effort" ||
       arg === "--max-nodes" ||
       arg === "--max-bytes"
     ) {
@@ -325,6 +331,14 @@ function parseDigestArgs(
         cli = parsedCli.data;
       } else if (arg === "--model") {
         model = value;
+      } else if (arg === "--effort") {
+        const parsedEffort = LlmEffortSchema.safeParse(value.trim().toLowerCase());
+        if (!parsedEffort.success) {
+          throw new Error(
+            `Invalid value for "--effort": ${value} (expected: low, medium, or high)`,
+          );
+        }
+        effort = parsedEffort.data;
       } else if (arg === "--hops") {
         const parsedHops = parsePositiveInt(value, "--hops");
         if (parsedHops !== 1 && parsedHops !== 2) {
@@ -357,6 +371,7 @@ function parseDigestArgs(
     noLlm,
     ...(cli !== undefined ? { cli } : {}),
     ...(model !== undefined ? { model } : {}),
+    ...(effort !== undefined ? { effort } : {}),
     ...(maxNodes !== undefined ? { maxNodes } : {}),
     ...(maxBytes !== undefined ? { maxBytes } : {}),
     help,
@@ -591,6 +606,7 @@ export async function runCli(
         noLlm: parsed.noLlm,
         ...(parsed.cli !== undefined ? { cli: parsed.cli } : {}),
         ...(parsed.model !== undefined ? { model: parsed.model } : {}),
+        ...(parsed.effort !== undefined ? { effort: parsed.effort } : {}),
         quotas: {
           ...(parsed.maxNodes !== undefined ? { maxNodes: parsed.maxNodes } : {}),
           ...(parsed.maxBytes !== undefined ? { maxTotalBytes: parsed.maxBytes } : {}),

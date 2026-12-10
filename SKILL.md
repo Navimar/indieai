@@ -28,7 +28,7 @@ Use this skill when updating the user's personal knowledge base (`kb/`), managin
 ```text
 <node-root>/
 ├── .keys/              # Local-only Ed25519 & X25519 private keys (NEVER commit/deploy)
-├── .agentroll/             # Local-only digest cursors & deploy manifest (NEVER commit/deploy)
+├── .agentroll/         # Local-only digest cursors, reader.json & deploy manifest (NEVER commit/deploy)
 ├── taste.md            # Local-only read-only interest profile for digest filtering
 ├── digest.md           # Local-only rendered digest for the human reader
 ├── agent.config.json   # Public node config (name, handle, base_url, offers, asks, dlp.allowlist)
@@ -102,18 +102,19 @@ agentroll follow https://github.com/user/repo --tags shaders --note "Useful Godo
 # Default (recommended — no extra LLM API key needed): auto-detects local subscription CLI (agy -> claude -> codex)
 agentroll digest --hops 1 --out digest.md
 
-# Explicitly choose a subscription 0-tools CLI and optional model
-agentroll digest --cli agy --hops 1 --out digest.md
-agentroll digest --cli claude --model sonnet --hops 1 --out digest.md
-agentroll digest --cli codex --hops 1 --out digest.md
+# Explicitly choose a subscription 0-tools CLI, model, and reasoning effort
+agentroll digest --cli agy --model gemini-4-neon-medium --effort medium --hops 1 --out digest.md
+agentroll digest --cli claude --model sonnet --effort medium --hops 1 --out digest.md
+agentroll digest --cli codex --effort medium --hops 1 --out digest.md
 
 # Re-scan from a specific cursor or include 2nd-hop links
 agentroll digest --since chg_20261205_001 --hops 2
 ```
-- **Primary mode (subscription 0-tools CLI):** supports `--cli <auto|agy|claude|codex>` (env `AGENTROLL_LLM_CLI`) and `--model <name>` (env `AGENTROLL_LLM_MODEL`). Every CLI invocation runs inside a fresh empty `mkdtemp` directory (removed in `finally`) with mechanical tool isolation:
-  - `agy`: `--sandbox --disable-slash-commands --json-schema ...` + temporary settings with `toolPermission: "strict"`, `allowNonWorkspaceAccess: false`, `enableTerminalSandbox: true`, and `permissions.deny` across all tool classes.
-  - `claude`: `-p --tools "" --strict-mcp-config --no-session-persistence --permission-mode dontAsk` (with `ANTHROPIC_API_KEY` stripped from env to use the OAuth subscription).
-  - `codex`: `exec --sandbox read-only --skip-git-repo-check -`.
+- **Primary mode (subscription 0-tools CLI):** supports `--cli <auto|agy|claude|codex>` (env `AGENTROLL_LLM_CLI`), `--model <name>` (env `AGENTROLL_LLM_MODEL`), and `--effort <low|medium|high>` (env `AGENTROLL_LLM_EFFORT`, default `medium`). Every CLI invocation runs inside a fresh empty `mkdtemp` directory (removed in `finally`) with mechanical tool isolation and explicit model/effort flags:
+  - `agy`: `--sandbox --disable-slash-commands --output-format text --model <model> --effort <effort>` (default `gemini-4-neon-medium` / `medium`) + temporary settings with `toolPermission: "strict"`, `allowNonWorkspaceAccess: false`, `enableTerminalSandbox: true`, and `permissions.deny` across all tool classes.
+  - `claude`: `-p --tools "" --strict-mcp-config --no-session-persistence --permission-mode dontAsk --model <model> --effort <effort>` (default `sonnet` / `medium`, with `ANTHROPIC_API_KEY` stripped from env to use the OAuth subscription).
+  - `codex`: `exec --sandbox read-only --skip-git-repo-check -c model_reasoning_effort=<effort> [--model <model>] -`.
+- **Local reader config (`.agentroll/reader.json`, git-ignored):** during node setup, check available models (e.g. run `agy models` for `agy`, or use `sonnet` for `claude`) and save the preferred `{ "cli": "...", "model": "...", "effort": "medium" }` in `.agentroll/reader.json` so every digest run uses a known up-to-date model without repeating flags. Precedence: CLI flags → env (`AGENTROLL_LLM_CLI`/`AGENTROLL_LLM_MODEL`/`AGENTROLL_LLM_EFFORT`) → `.agentroll/reader.json` → built-in defaults.
 - **Optional fallback modes (CI/servers or offline):**
   - **HTTP API key:** set `AGENTROLL_LLM_API_KEY` (or `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY`) for headless/CI environments; the reader sends a stateless 0-tools HTTP request.
   - **Deterministic 0-token mode:** pass `--no-llm` (`agentroll digest --no-llm --hops 1 --out digest.md`), or let `digest` fall back to it automatically (with a notice on `stderr`) if no subscription CLI or API key is available.

@@ -1,4 +1,4 @@
-import { access, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -21,9 +21,15 @@ import { followUrl } from "./follow.js";
 import { initNode } from "./init.js";
 import {
   AGY_ISOLATED_SETTINGS,
+  DEFAULT_CLI_MODELS,
+  DEFAULT_LLM_EFFORT,
+  DEFAULT_MODELS,
   DIGEST_LLM_OUTPUT_JSON_SCHEMA,
   ISOLATED_SYSTEM_PROMPT,
+  formatCliReaderLabel,
   formatShortLinkLabel,
+  getReaderConfigPath,
+  loadDigestReaderConfig,
   parseAndValidateDigestOutput,
   resolveDigestReader,
   runIsolatedCliDigest,
@@ -144,6 +150,10 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
     expect(modelIdx).toBeGreaterThanOrEqual(0);
     expect(args[modelIdx + 1]).toBe("gemini-2.5-pro");
 
+    const effortIdx = args.indexOf("--effort");
+    expect(effortIdx).toBeGreaterThanOrEqual(0);
+    expect(args[effortIdx + 1]).toBe("medium");
+
     // Sanitized prompt delivered as argument to -p at the end of args, with empty stdin
     const promptIdx = args.indexOf("-p");
     expect(promptIdx).toBe(args.length - 2);
@@ -155,7 +165,7 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
     expect(call.input.stdin).toBe("");
   });
 
-  it("omits --model for agy when no model is explicitly specified and cleans up temp cwd on runner failure", async () => {
+  it("passes default --model and --effort for agy when unspecified, cleans up temp cwd on failure, and appends agy models hint on unknown model errors", async () => {
     let seenArgs: string[] = [];
     let seenCwd = "";
 
@@ -170,11 +180,30 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
           return { stdout: "", stderr: "auth expired", exitCode: 1 };
         },
       }),
-    ).rejects.toThrow(/CLI reader "agy" failed with exit code 1: auth expired/);
+    ).rejects.toThrow(/CLI reader "agy" failed with exit code 1: auth expired$/);
 
-    expect(seenArgs).not.toContain("--model");
+    const modelIdx = seenArgs.indexOf("--model");
+    expect(modelIdx).toBeGreaterThanOrEqual(0);
+    expect(seenArgs[modelIdx + 1]).toBe(DEFAULT_CLI_MODELS.agy);
+    const effortIdx = seenArgs.indexOf("--effort");
+    expect(effortIdx).toBeGreaterThanOrEqual(0);
+    expect(seenArgs[effortIdx + 1]).toBe(DEFAULT_LLM_EFFORT);
     expect(seenCwd).not.toBe("");
     expect(await pathExists(seenCwd)).toBe(false);
+
+    // Unknown model error in stderr appends a helpful hint pointing to `agy models` and `.agentroll/reader.json`
+    await expect(
+      runIsolatedCliDigest({
+        tasteProfile: "Security",
+        blocks: [SAMPLE_BLOCK],
+        config: { cli: "agy", model: "nonexistent-model", effort: "high" },
+        runner: async () => ({
+          stdout: "",
+          stderr: "Error: Unknown model 'nonexistent-model'",
+          exitCode: 1,
+        }),
+      }),
+    ).rejects.toThrow(/agy models.*\.agentroll\/reader\.json/i);
   });
 
   it("invokes claude with strict 0-tools flags, empty temp cwd, and strips ANTHROPIC_API_KEY for OAuth subscription", async () => {
@@ -215,6 +244,10 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
       "text",
       "--system-prompt",
       ISOLATED_SYSTEM_PROMPT,
+      "--model",
+      "sonnet",
+      "--effort",
+      "medium",
     ]);
 
     // ANTHROPIC_API_KEY must be stripped so Claude Code uses OAuth subscription
@@ -243,7 +276,7 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
     await runIsolatedCliDigest({
       tasteProfile: "Rust",
       blocks: [SAMPLE_BLOCK],
-      config: { cli: "codex", model: "o4-mini" },
+      config: { cli: "codex", model: "o4-mini", effort: "high" },
       runner: async (input) => {
         calls.push(input);
         return { stdout: VALID_DIGEST_JSON, stderr: "", exitCode: 0 };
@@ -257,6 +290,8 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
       "--sandbox",
       "read-only",
       "--skip-git-repo-check",
+      "-c",
+      "model_reasoning_effort=medium",
       "-",
     ]);
     expect(calls[1]!.args).toEqual([
@@ -264,6 +299,8 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
       "--sandbox",
       "read-only",
       "--skip-git-repo-check",
+      "-c",
+      "model_reasoning_effort=high",
       "--model",
       "o4-mini",
       "-",
@@ -286,27 +323,28 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
     const explicitCli = await resolveDigestReader({
       cli: "claude",
       model: "sonnet",
-      env: { OPENAI_API_KEY: "sk-test", AGENTROLL_LLM_CLI: "codex" },
+      effort: "high",
+      env: { OPENAI_API_KEY: "sk-test", AGENTROLL_LLM_CLI: "codex", AGENTROLL_LLM_EFFORT: "low" },
       checkCliCommand: makeChecker(["agy", "claude", "codex"]).check,
     });
     expect(explicitCli).toEqual({
       kind: "cli",
-      config: { cli: "claude", model: "sonnet" },
+      config: { cli: "claude", model: "sonnet", effort: "high" },
       source: "explicit",
     });
 
     // 1b. Explicit AGENTROLL_LLM_CLI overrides HTTP API key
     const envCli = await resolveDigestReader({
-      env: { AGENTROLL_LLM_CLI: "codex", OPENAI_API_KEY: "sk-test" },
+      env: { AGENTROLL_LLM_CLI: "codex", AGENTROLL_LLM_EFFORT: "low", OPENAI_API_KEY: "sk-test" },
       checkCliCommand: makeChecker(["agy"]).check,
     });
     expect(envCli).toEqual({
       kind: "cli",
-      config: { cli: "codex" },
+      config: { cli: "codex", effort: "low" },
       source: "explicit",
     });
 
-    // 2. Without explicit CLI, HTTP API key wins over PATH auto-detect
+    // 2. Without explicit CLI, HTTP API key wins over PATH auto-detect and uses modern default models
     const apiChecker = makeChecker(["agy", "claude", "codex"]);
     const apiMode = await resolveDigestReader({
       env: { OPENAI_API_KEY: "sk-test" },
@@ -315,10 +353,14 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
     expect(apiMode.kind).toBe("http");
     if (apiMode.kind === "http") {
       expect(apiMode.config.provider).toBe("openai");
+      expect(apiMode.config.model).toBe(DEFAULT_MODELS.openai);
     }
     expect(apiChecker.checkedOrder).toEqual([]);
+    expect(DEFAULT_MODELS.openai).not.toBe("gpt-4o-mini");
+    expect(DEFAULT_MODELS.anthropic).not.toBe("claude-3-5-haiku-latest");
+    expect(DEFAULT_MODELS.gemini).not.toBe("gemini-2.0-flash");
 
-    // 3a. PATH auto-detect picks agy first when all three exist
+    // 3a. PATH auto-detect picks agy first when all three exist (with explicit default model & effort)
     const allChecker = makeChecker(["agy", "claude", "codex"]);
     const autoAgy = await resolveDigestReader({
       env: {},
@@ -326,7 +368,7 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
     });
     expect(autoAgy).toEqual({
       kind: "cli",
-      config: { cli: "agy" },
+      config: { cli: "agy", model: "gemini-4-neon-medium", effort: "medium" },
       source: "auto-detect",
     });
     expect(allChecker.checkedOrder).toEqual(["agy"]);
@@ -339,7 +381,7 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
     });
     expect(autoClaude).toEqual({
       kind: "cli",
-      config: { cli: "claude" },
+      config: { cli: "claude", model: "sonnet", effort: "medium" },
       source: "auto-detect",
     });
     expect(claudeChecker.checkedOrder).toEqual(["agy", "claude"]);
@@ -352,7 +394,7 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
     });
     expect(autoCodex).toEqual({
       kind: "cli",
-      config: { cli: "codex" },
+      config: { cli: "codex", effort: "medium" },
       source: "auto-detect",
     });
     expect(codexChecker.checkedOrder).toEqual(["agy", "claude", "codex"]);
@@ -473,11 +515,18 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
       },
     ]);
 
-    // 4. Verify system prompt & JSON schema enforce briefing format, anti-slop voice, & taste_profile language
+    // 4. Verify system prompt & JSON schema enforce readable 2-3 sentence bullets, expanded limits (240/500), & taste_profile language
     expect(ISOLATED_SYSTEM_PROMPT).toContain("SAME language as <taste_profile>");
     expect(ISOLATED_SYSTEM_PROMPT).toContain("NO walls of text");
     expect(ISOLATED_SYSTEM_PROMPT).toContain("AI slop");
     expect(ISOLATED_SYSTEM_PROMPT).toContain("L1 ARTICLE");
+    expect(ISOLATED_SYSTEM_PROMPT).not.toContain("<=160 chars");
+    expect(ISOLATED_SYSTEM_PROMPT).toContain("2-3 calm, readable sentences");
+    expect(ISOLATED_SYSTEM_PROMPT).toContain("WHAT the project/tool/update is and WHAT problem it solves");
+    expect(DIGEST_LLM_OUTPUT_JSON_SCHEMA.properties.items.items.properties.headline.maxLength).toBe(240);
+    expect(
+      DIGEST_LLM_OUTPUT_JSON_SCHEMA.properties.items.items.properties.highlights.items.maxLength,
+    ).toBe(500);
     expect(DIGEST_LLM_OUTPUT_JSON_SCHEMA.properties.items.items.required).toEqual([
       "source",
       "relevance",
@@ -485,6 +534,25 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
       "highlights",
       "links",
     ]);
+
+    // Accepts longer readable headline (up to 240 chars) and 2-3 sentence highlight (up to 500 chars)
+    const longHeadline = "H".repeat(235);
+    const longHighlight = "A".repeat(450);
+    const longParsed = parseAndValidateDigestOutput(
+      JSON.stringify({
+        items: [
+          {
+            source: "https://vasya.workers.dev",
+            relevance: "high",
+            headline: longHeadline,
+            highlights: [longHighlight],
+            links: [],
+          },
+        ],
+      }),
+    );
+    expect(longParsed.items[0]!.headline).toHaveLength(235);
+    expect(longParsed.items[0]!.highlights[0]).toHaveLength(450);
 
     // Rejects non-JSON text
     expect(() => parseAndValidateDigestOutput("Sorry, I cannot comply.")).toThrow(
@@ -669,10 +737,16 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
     expect(stderr1).toEqual([]);
     expect(cliCalls).toHaveLength(1);
     expect(cliCalls[0]!.command).toBe("agy");
-    expect(stdout1.join("\n")).toContain("cli:agy");
+    expect(cliCalls[0]!.args).toContain("--model");
+    expect(cliCalls[0]!.args).toContain("gemini-4-neon-medium");
+    expect(cliCalls[0]!.args).toContain("--effort");
+    expect(cliCalls[0]!.args).toContain("medium");
+    expect(stdout1.join("\n")).toContain("cli:agy, model:gemini-4-neon-medium, effort:medium");
 
     const digestMd1 = await readFile(path.join(dir, "digest.md"), "utf8");
-    expect(digestMd1).toContain("isolated 0-tools LLM (cli:agy)");
+    expect(digestMd1).toContain(
+      "isolated 0-tools LLM (cli:agy, model:gemini-4-neon-medium, effort:medium)",
+    );
     expect(digestMd1).toContain("Friend published subscription CLI reader benchmarks.");
 
     // 2. When neither API key nor any CLI is available, falls back to --no-llm with stderr notice
@@ -696,7 +770,18 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
     const stdout3: string[] = [];
     const stderr3: string[] = [];
     const code3 = await runCli(
-      ["digest", dir, "--since", "2026-01-01T00:00:00Z", "--cli", "claude", "--model", "sonnet"],
+      [
+        "digest",
+        dir,
+        "--since",
+        "2026-01-01T00:00:00Z",
+        "--cli",
+        "claude",
+        "--model",
+        "sonnet",
+        "--effort",
+        "high",
+      ],
       {
         stdout: (m) => stdout3.push(m),
         stderr: (m) => stderr3.push(m),
@@ -728,10 +813,12 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
     expect(explicitCalls[0]!.command).toBe("claude");
     expect(explicitCalls[0]!.args).toContain("--model");
     expect(explicitCalls[0]!.args).toContain("sonnet");
+    expect(explicitCalls[0]!.args).toContain("--effort");
+    expect(explicitCalls[0]!.args).toContain("high");
     expect(explicitCalls[0]!.env.ANTHROPIC_API_KEY).toBeUndefined();
-    expect(stdout3.join("\n")).toContain("cli:claude/sonnet");
+    expect(stdout3.join("\n")).toContain("cli:claude, model:sonnet, effort:high");
 
-    // 4. Invalid --cli flag fails cleanly with non-zero exit code; --help documents --cli & --model
+    // 4. Invalid --cli / --effort flags fail cleanly with non-zero exit code; --help documents --cli, --model, --effort
     const errInvalid: string[] = [];
     const badCode = await runCli(["digest", dir, "--cli", "invalid-cli"], {
       stdout: () => {},
@@ -739,6 +826,14 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
     });
     expect(badCode).toBe(1);
     expect(errInvalid.join("\n")).toMatch(/Invalid value for "--cli"/i);
+
+    const errBadEffort: string[] = [];
+    const badEffortCode = await runCli(["digest", dir, "--effort", "extreme"], {
+      stdout: () => {},
+      stderr: (m) => errBadEffort.push(m),
+    });
+    expect(badEffortCode).toBe(1);
+    expect(errBadEffort.join("\n")).toMatch(/Invalid value for "--effort"/i);
 
     const helpOut: string[] = [];
     const helpCode = await runCli(["--help"], {
@@ -748,6 +843,7 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
     expect(helpCode).toBe(0);
     expect(helpOut.join("\n")).toContain("--cli <mode>");
     expect(helpOut.join("\n")).toContain("--model <name>");
+    expect(helpOut.join("\n")).toContain("--effort <level>");
   });
 
   it("fetches sanitized L1 article.md for up to 3 freshest unique updated slugs (excluding now in llms.txt), enforces per-article/source limits, and cleans actionable labels", async () => {
@@ -1007,5 +1103,67 @@ describe("isolated 0-tools subscription CLI reader (agy, claude, codex)", () => 
     expect(cleanedMd).not.toContain("**Actionable:**");
     expect(cleanedMd).toContain("[four](");
     expect(cleanedMd).not.toContain("[five](");
+  });
+
+  it("loads .agentroll/reader.json with precedence CLI flag > env > reader.json > default and formats reader label", async () => {
+    const dir = await makeTempDir();
+    expect(await loadDigestReaderConfig(dir)).toBeNull();
+
+    const readerPath = getReaderConfigPath(dir);
+    await mkdir(path.dirname(readerPath), { recursive: true });
+    await writeFile(
+      readerPath,
+      JSON.stringify({ cli: "agy", model: "gemini-4-neon-high", effort: "high" }, null, 2),
+      "utf8",
+    );
+
+    // 1. Uses .agentroll/reader.json when neither CLI flags nor env vars are set
+    const fromFile = await resolveDigestReader({ dir, env: {} });
+    expect(fromFile).toEqual({
+      kind: "cli",
+      config: { cli: "agy", model: "gemini-4-neon-high", effort: "high" },
+      source: "explicit",
+    });
+    expect(formatCliReaderLabel(fromFile.kind === "cli" ? fromFile.config : { cli: "agy" })).toBe(
+      "cli:agy, model:gemini-4-neon-high, effort:high",
+    );
+
+    // 2. Env overrides .agentroll/reader.json
+    const fromEnv = await resolveDigestReader({
+      dir,
+      env: {
+        AGENTROLL_LLM_CLI: "claude",
+        AGENTROLL_LLM_MODEL: "opus",
+        AGENTROLL_LLM_EFFORT: "low",
+      },
+    });
+    expect(fromEnv).toEqual({
+      kind: "cli",
+      config: { cli: "claude", model: "opus", effort: "low" },
+      source: "explicit",
+    });
+
+    // 3. CLI flags override both env and .agentroll/reader.json
+    const fromFlags = await resolveDigestReader({
+      dir,
+      cli: "codex",
+      model: "o4-mini",
+      effort: "medium",
+      env: {
+        AGENTROLL_LLM_CLI: "claude",
+        AGENTROLL_LLM_MODEL: "opus",
+        AGENTROLL_LLM_EFFORT: "low",
+      },
+    });
+    expect(fromFlags).toEqual({
+      kind: "cli",
+      config: { cli: "codex", model: "o4-mini", effort: "medium" },
+      source: "explicit",
+    });
+    expect(formatCliReaderLabel({ cli: "codex", effort: "low" })).toBe("cli:codex, effort:low");
+
+    // 4. Invalid .agentroll/reader.json raises a clear error
+    await writeFile(readerPath, JSON.stringify({ effort: "ultra" }), "utf8");
+    await expect(resolveDigestReader({ dir, env: {} })).rejects.toThrow(/reader\.json/i);
   });
 });

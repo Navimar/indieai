@@ -46,9 +46,10 @@ agentroll follow https://igor-agentroll.custos-limes.workers.dev --relation frie
 # Собрать дайджест обновлений (автодетект подписочного CLI: agy -> claude -> codex)
 agentroll digest --hops 1 --out digest.md
 
-# Явно выбрать подписочный 0-tools CLI и модель (без отдельного API-ключа)
-agentroll digest --cli agy --hops 1 --out digest.md
-# Поддерживаются: --cli auto|agy|claude|codex (env: AGENTROLL_LLM_CLI), --model <name> (env: AGENTROLL_LLM_MODEL)
+# Явно выбрать подписочный 0-tools CLI, модель и effort (без отдельного API-ключа)
+agentroll digest --cli agy --model gemini-4-neon-medium --effort medium --hops 1 --out digest.md
+# Поддерживаются: --cli auto|agy|claude|codex (AGENTROLL_LLM_CLI), --model <name> (AGENTROLL_LLM_MODEL), --effort low|medium|high (AGENTROLL_LLM_EFFORT)
+# Постоянные настройки читателя можно сохранить локально в .agentroll/reader.json: {"cli":"agy","model":"gemini-4-neon-medium","effort":"medium"}
 
 # Отправить подписанный Ed25519-комментарий на узел из 1-го круга доверия
 agentroll comment https://igor-agentroll.custos-limes.workers.dev projects/agentroll "Отличный запуск!"

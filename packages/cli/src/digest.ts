@@ -20,6 +20,7 @@ import {
   readResponseTextWithLimit,
 } from "./follow.js";
 import {
+  formatCliReaderLabel,
   formatShortLinkLabel,
   normalizeDigestItem,
   resolveDigestReader,
@@ -32,6 +33,7 @@ import {
   type DigestRelevance,
   type IsolatedLlmConfig,
   type LlmCliOption,
+  type LlmEffort,
 } from "./llm.js";
 import {
   sanitizeExternalBlock,
@@ -92,6 +94,7 @@ export interface DigestOptions {
   noLlm?: boolean;
   cli?: LlmCliOption;
   model?: string;
+  effort?: LlmEffort;
   quotas?: DigestQuotas;
   llmConfig?: IsolatedLlmConfig;
   env?: Record<string, string | undefined>;
@@ -514,10 +517,10 @@ function buildDeterministicItems(
         .map((l) => sanitizeText(l, { maxChars: 260 }).content.trim())
         .filter((l) => l.length > 0);
       if (contentLines.length > 1) {
-        headline = contentLines[0]!.slice(0, 200);
+        headline = contentLines[0]!.slice(0, 240);
         highlights = contentLines.slice(1, 5);
       } else if (contentLines.length === 1) {
-        headline = contentLines[0]!.slice(0, 200);
+        headline = contentLines[0]!.slice(0, 240);
         highlights = [contentLines[0]!];
       } else {
         headline = "Source fetched with no structured changelog entries.";
@@ -654,14 +657,14 @@ export function renderDigestMarkdown(params: {
         lines.push(`### ${heading}`);
         lines.push("");
 
-        const cleanHeadline = sanitizeSingleLine(item.headline, 200);
+        const cleanHeadline = sanitizeSingleLine(item.headline, 240);
         if (cleanHeadline) {
           lines.push(`> ${cleanHeadline}`);
           lines.push("");
         }
 
         const cleanHighlights = item.highlights
-          .map((h) => sanitizeSingleLine(h, 300))
+          .map((h) => sanitizeSingleLine(h, 500))
           .filter((h) => h.length > 0);
 
         const isSingleDuplicateHeadline =
@@ -784,9 +787,11 @@ export async function runDigest(options: DigestOptions): Promise<DigestResult> {
 
   const effectiveEnv = options.env ?? process.env;
   const resolvedReader = await resolveDigestReader({
+    dir,
     ...(options.noLlm !== undefined ? { noLlm: options.noLlm } : {}),
     ...(options.cli !== undefined ? { cli: options.cli } : {}),
     ...(options.model !== undefined ? { model: options.model } : {}),
+    ...(options.effort !== undefined ? { effort: options.effort } : {}),
     ...(options.llmConfig !== undefined ? { llmConfig: options.llmConfig } : {}),
     env: effectiveEnv,
     ...(options.checkCliCommand !== undefined ? { checkCliCommand: options.checkCliCommand } : {}),
@@ -1151,9 +1156,7 @@ export async function runDigest(options: DigestOptions): Promise<DigestResult> {
     items = buildDeterministicItems(collected, tasteProfile);
   } else if (resolvedReader.kind === "cli") {
     mode = "llm";
-    modelLabel = resolvedReader.config.model
-      ? `cli:${resolvedReader.config.cli}/${resolvedReader.config.model}`
-      : `cli:${resolvedReader.config.cli}`;
+    modelLabel = formatCliReaderLabel(resolvedReader.config);
     if (collected.length === 0) {
       items = [];
     } else {

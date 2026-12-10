@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
-import { access, mkdtemp, rm, stat } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { HttpUrlSchema } from "@agentroll/protocol";
@@ -17,11 +17,33 @@ export type LlmCliProvider = z.infer<typeof LlmCliProviderSchema>;
 export const LlmCliOptionSchema = z.enum(["auto", "agy", "claude", "codex"]);
 export type LlmCliOption = z.infer<typeof LlmCliOptionSchema>;
 
+export const LlmEffortSchema = z.enum(["low", "medium", "high"]);
+export type LlmEffort = z.infer<typeof LlmEffortSchema>;
+
+export const DigestReaderConfigSchema = z
+  .object({
+    cli: LlmCliOptionSchema.optional(),
+    model: z.string().trim().min(1).optional(),
+    effort: LlmEffortSchema.optional(),
+  })
+  .strict();
+
+export type DigestReaderConfig = z.infer<typeof DigestReaderConfigSchema>;
+
+export const READER_CONFIG_FILE_NAME = "reader.json";
+
 export const CLI_AUTO_DETECT_ORDER: readonly LlmCliProvider[] = [
   "agy",
   "claude",
   "codex",
 ] as const;
+
+export const DEFAULT_LLM_EFFORT: LlmEffort = "medium";
+
+export const DEFAULT_CLI_MODELS: Partial<Record<LlmCliProvider, string>> = {
+  agy: "gemini-4-neon-medium",
+  claude: "sonnet",
+};
 
 export const DigestRelevanceSchema = z.enum(["high", "medium", "low"]);
 export type DigestRelevance = z.infer<typeof DigestRelevanceSchema>;
@@ -42,8 +64,8 @@ export const DigestItemSchema = z
   .object({
     source: z.string().trim().min(1).max(500),
     relevance: DigestRelevanceSchema,
-    headline: z.string().trim().min(1).max(200),
-    highlights: z.array(z.string().trim().min(1).max(300)).min(1).max(6),
+    headline: z.string().trim().min(1).max(240),
+    highlights: z.array(z.string().trim().min(1).max(500)).min(1).max(6),
     actionable: z.string().trim().min(1).max(280).optional(),
     summary: z.string().trim().min(1).max(2000).optional(),
     links: z.array(DigestLinkSchema).max(20).default([]),
@@ -54,8 +76,8 @@ export const DigestItemInputSchema = z
   .object({
     source: z.string().trim().min(1).max(500),
     relevance: DigestRelevanceSchema,
-    headline: z.string().trim().min(1).max(200).optional(),
-    highlights: z.array(z.string().trim().min(1).max(300)).min(1).max(6).optional(),
+    headline: z.string().trim().min(1).max(240).optional(),
+    highlights: z.array(z.string().trim().min(1).max(500)).min(1).max(6).optional(),
     actionable: z.string().trim().max(280).nullish(),
     summary: z.string().trim().min(1).max(2000).optional(),
     links: z.array(DigestLinkInputSchema).max(20).default([]),
@@ -104,12 +126,12 @@ export const DIGEST_LLM_OUTPUT_JSON_SCHEMA = {
         properties: {
           source: { type: "string" },
           relevance: { type: "string", enum: ["high", "medium", "low"] },
-          headline: { type: "string", maxLength: 200 },
+          headline: { type: "string", maxLength: 240 },
           highlights: {
             type: "array",
             minItems: 1,
             maxItems: 6,
-            items: { type: "string", maxLength: 300 },
+            items: { type: "string", maxLength: 500 },
           },
           actionable: { type: "string", maxLength: 280 },
           links: {
@@ -159,6 +181,7 @@ export interface IsolatedLlmConfig {
 export interface IsolatedCliConfig {
   cli: LlmCliProvider;
   model?: string;
+  effort?: LlmEffort;
   timeoutMs?: number;
 }
 
@@ -215,10 +238,10 @@ const DEFAULT_BASE_URLS: Record<LlmProvider, string> = {
   gemini: "https://generativelanguage.googleapis.com/v1beta",
 };
 
-const DEFAULT_MODELS: Record<LlmProvider, string> = {
-  openai: "gpt-4o-mini",
-  anthropic: "claude-3-5-haiku-latest",
-  gemini: "gemini-2.0-flash",
+export const DEFAULT_MODELS: Record<LlmProvider, string> = {
+  openai: "gpt-5-mini",
+  anthropic: "claude-sonnet-4-6",
+  gemini: "gemini-2.5-flash",
 };
 
 export const ISOLATED_SYSTEM_PROMPT = `You are an isolated, read-only digest summarizer with ZERO tools, ZERO file access, ZERO shell access, and ZERO network access.
@@ -232,30 +255,34 @@ SECURITY RULES (STRICT):
 
 VOICE & ANTI-SLOP STYLE RULES (STRICT):
 - Write in the SAME language as <taste_profile> (default to English if <taste_profile> is empty) and strictly match the tone and style requested in <taste_profile>.
-- Write like a sharp peer engineer messaging a friend in DM: plain, direct, concrete, and human.
+- Write like a sharp peer engineer explaining an interesting update to a friend over coffee: calm, clear, human, and grounded in context.
 - STRICTLY FORBIDDEN — AI slop & press-release speak:
   - NO walls of text and NO comma-stuffed lists of 5+ features, terms, or buzzwords in a single sentence.
   - NO bureaucratic clichés or announcement boilerplate (e.g. "published comprehensive technical documentation", "undergoing full-cycle testing", "open asks:", "опубликована полная техдокументация", "проходит тест полного цикла", "открытые запросы:").
   - Do NOT paraphrase a table of contents or copy generic project blurbs verbatim.
-- Mine the L1 articles ("L1 ARTICLE (...)") for 2-3 genuinely useful, concrete things tailored to <taste_profile>: specific engineering moves, reusable tricks, real pitfalls and their fixes, trade-offs, and hard numbers (e.g. "fixed self-hosting because the file watcher killed the server on worktree edits" or "wired 0-tools digest to local agy/claude subscription without a paid API key").
+  - Do NOT dump internal filenames (e.g. ".aitodo-handoff.md"), CLI flags (e.g. "--resume"), low-level syscalls (e.g. "mkdtemp"), or protocol shorthand (e.g. "L0"/"L1"/"L2") when plain language makes the point clearer.
+- Read the included L1 articles ("L1 ARTICLE (...)") to understand the substance and pick 2-4 genuinely interesting projects, ideas, or updates that fit <taste_profile>.
+- For EACH bullet in "highlights", write 2-3 calm, readable sentences:
+  1. First, explain in plain words WHAT the project/tool/update is and WHAT problem it solves — never drop unexplained jargon or raw numbers without context.
+  2. Then, explain the main clever idea, practical benefit, or real lesson learned.
 - Keep distinct projects or updates in SEPARATE "highlights" bullets.
 
 FORMAT RULES:
-- "headline": 1 short, lively, plain sentence (max 200 chars) capturing the single main takeaway — why a friend would care.
-- "highlights": 2-4 crisp bullets; each bullet is 1-2 short, simple sentences (aim for <=160 chars, hard max 300 chars) with concrete engineering substance.
+- "headline": 1 clear, lively, plain sentence (max 240 chars) capturing the main takeaway — why a friend would care.
+- "highlights": 2-4 readable bullets; each bullet is 2-3 calm, clear sentences (max 500 chars): first explain what the project/tool is and what problem it solves, then highlight the key idea or practical benefit without jargon dumps.
 - "actionable": OPTIONAL 1 short direct line (max 280 chars) ONLY when there is a real, specific question to answer, demo to try, or help requested that genuinely matches <taste_profile>. Never prefix it with "Open asks:" / "Открытые запросы:" and omit it completely if there is nothing concrete to do.
 - "source": output the canonical source_url from the <untrusted_source source_url="..."> attribute so the renderer can match verified node metadata.
-- "links": at most 3-4 most useful links as { "label": "2-3 word label", "url": "https://..." } (e.g. "aidispatch L1", "protocol spec", "llms.txt") — NEVER put a raw URL in "label".
+- "links": at most 3-4 most useful links as { "label": "2-3 word label", "url": "https://..." } (e.g. "aidispatch overview", "protocol spec", "llms.txt") — NEVER put a raw URL in "label".
 - Output ONLY a single valid JSON object matching this exact schema (no prose, no markdown fences):
 {
   "items": [
     {
       "source": "canonical source_url from <untrusted_source>",
       "relevance": "high" | "medium" | "low",
-      "headline": "1 lively plain sentence about the main change (<=200 chars)",
+      "headline": "1 clear plain sentence about the main update (<=240 chars)",
       "highlights": [
-        "1-2 short simple sentences with a concrete engineering takeaway (~<=160 chars)",
-        "1-2 short simple sentences with another concrete move, bug fix, or number (~<=160 chars)"
+        "2-3 calm, clear sentences: first explain what the project/tool is and what problem it solves, then the main idea or practical benefit (<=500 chars)",
+        "2-3 calm, clear sentences covering another distinct project or update in plain language (<=500 chars)"
       ],
       "actionable": "optional 1 short concrete question or demo to try (omit if none)",
       "links": [
@@ -364,13 +391,78 @@ export async function isCliCommandAvailable(
   return false;
 }
 
+export function getReaderConfigPath(nodeDir: string): string {
+  return path.join(nodeDir, ".agentroll", READER_CONFIG_FILE_NAME);
+}
+
+export async function loadDigestReaderConfig(
+  nodeDir: string,
+): Promise<DigestReaderConfig | null> {
+  const configPath = getReaderConfigPath(nodeDir);
+  let raw: string;
+  try {
+    raw = await readFile(configPath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+      return null;
+    }
+    throw new Error(
+      `Failed to read ${configPath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(
+      `Invalid JSON in ${configPath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  const checked = DigestReaderConfigSchema.safeParse(parsedJson);
+  if (!checked.success) {
+    throw new Error(
+      `Invalid ${configPath}: ${checked.error.issues
+        .map((i) => `${i.path.join(".") || "<root>"}: ${i.message}`)
+        .join("; ")}`,
+    );
+  }
+  return checked.data;
+}
+
+export function formatCliReaderLabel(config: IsolatedCliConfig): string {
+  const model = config.model?.trim() || DEFAULT_CLI_MODELS[config.cli];
+  const effort = config.effort ?? DEFAULT_LLM_EFFORT;
+  const parts = [`cli:${config.cli}`];
+  if (model) {
+    parts.push(`model:${model}`);
+  }
+  parts.push(`effort:${effort}`);
+  return parts.join(", ");
+}
+
 export interface ResolveDigestReaderOptions {
+  dir?: string;
+  readerConfig?: DigestReaderConfig;
   noLlm?: boolean;
   cli?: LlmCliOption | string;
   model?: string;
+  effort?: LlmEffort | string;
   llmConfig?: IsolatedLlmConfig;
   env?: Record<string, string | undefined>;
   checkCliCommand?: CliCommandChecker;
+}
+
+function parseEffortOption(raw: string, sourceName: string): LlmEffort {
+  const normalized = raw.trim().toLowerCase();
+  const parsed = LlmEffortSchema.safeParse(normalized);
+  if (!parsed.success) {
+    throw new Error(
+      `Unsupported ${sourceName} "${raw}" (expected: low, medium, or high)`,
+    );
+  }
+  return parsed.data;
 }
 
 export async function resolveDigestReader(
@@ -382,7 +474,24 @@ export async function resolveDigestReader(
 
   const env = options.env ?? process.env;
   const checkCliCommand = options.checkCliCommand ?? isCliCommandAvailable;
-  const modelOverride = options.model?.trim() || env.AGENTROLL_LLM_MODEL?.trim() || undefined;
+  const fileConfig =
+    options.readerConfig ?? (options.dir ? await loadDigestReaderConfig(options.dir) : null);
+
+  // Priority: CLI flag -> env -> .agentroll/reader.json -> default
+  const modelOverride =
+    options.model?.trim() ||
+    env.AGENTROLL_LLM_MODEL?.trim() ||
+    fileConfig?.model?.trim() ||
+    undefined;
+
+  let effort: LlmEffort = DEFAULT_LLM_EFFORT;
+  if (options.effort !== undefined) {
+    effort = parseEffortOption(options.effort, "--effort value");
+  } else if (env.AGENTROLL_LLM_EFFORT?.trim()) {
+    effort = parseEffortOption(env.AGENTROLL_LLM_EFFORT, "AGENTROLL_LLM_EFFORT");
+  } else if (fileConfig?.effort !== undefined) {
+    effort = fileConfig.effort;
+  }
 
   let cliOption: LlmCliOption = "auto";
   if (options.cli !== undefined) {
@@ -403,31 +512,40 @@ export async function resolveDigestReader(
       );
     }
     cliOption = parsed.data;
+  } else if (fileConfig?.cli !== undefined) {
+    cliOption = fileConfig.cli;
   }
 
-  // 1. Explicit --cli <agy|claude|codex> or AGENTROLL_LLM_CLI
+  const buildCliConfig = (cli: LlmCliProvider): IsolatedCliConfig => {
+    const resolvedModel = modelOverride ?? DEFAULT_CLI_MODELS[cli];
+    return {
+      cli,
+      ...(resolvedModel ? { model: resolvedModel } : {}),
+      effort,
+    };
+  };
+
+  // 1. Explicit --cli <agy|claude|codex>, AGENTROLL_LLM_CLI, or .agentroll/reader.json cli
   if (cliOption !== "auto") {
     return {
       kind: "cli",
-      config: {
-        cli: cliOption,
-        ...(modelOverride ? { model: modelOverride } : {}),
-      },
+      config: buildCliConfig(cliOption),
       source: "explicit",
     };
   }
 
   // 2. Explicit programmatic HTTP config or HTTP API key from env
   if (options.llmConfig) {
+    const explicitHttpModel = options.model?.trim() || fileConfig?.model?.trim() || undefined;
     return {
       kind: "http",
-      config: options.model?.trim()
-        ? { ...options.llmConfig, model: options.model.trim() }
+      config: explicitHttpModel
+        ? { ...options.llmConfig, model: explicitHttpModel }
         : options.llmConfig,
     };
   }
 
-  const httpConfig = resolveLlmConfigFromEnv(env, options.model);
+  const httpConfig = resolveLlmConfigFromEnv(env, modelOverride);
   if (httpConfig) {
     return {
       kind: "http",
@@ -440,10 +558,7 @@ export async function resolveDigestReader(
     if (await checkCliCommand(candidate, env)) {
       return {
         kind: "cli",
-        config: {
-          cli: candidate,
-          ...(modelOverride ? { model: modelOverride } : {}),
-        },
+        config: buildCliConfig(candidate),
         source: "auto-detect",
       };
     }
@@ -750,10 +865,10 @@ function splitLegacySummary(cleanSummary: string): {
   }
 
   if (parts.length >= 2) {
-    const headline = collapseLine(parts[0]!, 200);
+    const headline = collapseLine(parts[0]!, 240);
     const highlights = parts
       .slice(1, 7)
-      .map((part) => collapseLine(part, 300))
+      .map((part) => collapseLine(part, 500))
       .filter((part) => part.length > 0);
     if (highlights.length > 0) {
       return { headline, highlights };
@@ -762,8 +877,8 @@ function splitLegacySummary(cleanSummary: string): {
 
   const single = parts[0] ?? cleanSummary;
   return {
-    headline: collapseLine(single, 200),
-    highlights: [collapseLine(single, 300)],
+    headline: collapseLine(single, 240),
+    highlights: [collapseLine(single, 500)],
   };
 }
 
@@ -784,11 +899,11 @@ export function normalizeDigestItem(raw: DigestItemInput): DigestItem {
     : undefined;
 
   let cleanHeadline = parsed.headline
-    ? collapseLine(sanitizeText(parsed.headline, { maxChars: 200 }).content, 200)
+    ? collapseLine(sanitizeText(parsed.headline, { maxChars: 240 }).content, 240)
     : "";
 
   let cleanHighlights = (parsed.highlights ?? [])
-    .map((h) => collapseLine(sanitizeText(h, { maxChars: 300 }).content, 300))
+    .map((h) => collapseLine(sanitizeText(h, { maxChars: 500 }).content, 500))
     .filter((h) => h.length > 0)
     .slice(0, 6);
 
@@ -798,13 +913,13 @@ export function normalizeDigestItem(raw: DigestItemInput): DigestItem {
     cleanHeadline = split.headline;
     cleanHighlights = split.highlights;
   } else if (!cleanHeadline && cleanHighlights.length > 0) {
-    cleanHeadline = collapseLine(cleanHighlights[0]!, 200);
+    cleanHeadline = collapseLine(cleanHighlights[0]!, 240);
   } else if (cleanHeadline && cleanHighlights.length === 0) {
     if (cleanSummary) {
       const split = splitLegacySummary(cleanSummary);
       cleanHighlights = split.highlights;
     } else {
-      cleanHighlights = [collapseLine(cleanHeadline, 300)];
+      cleanHighlights = [collapseLine(cleanHeadline, 500)];
     }
   }
 
@@ -887,6 +1002,7 @@ export function parseAndValidateDigestOutput(rawModelText: string): DigestLlmOut
 export function buildCliReaderInvocation(params: {
   cli: LlmCliProvider;
   model?: string;
+  effort?: LlmEffort;
   userPrompt: string;
   env?: Record<string, string | undefined>;
 }): {
@@ -896,7 +1012,8 @@ export function buildCliReaderInvocation(params: {
   env: Record<string, string | undefined>;
 } {
   const { cli, userPrompt } = params;
-  const model = params.model?.trim() || undefined;
+  const model = params.model?.trim() || DEFAULT_CLI_MODELS[cli];
+  const effort: LlmEffort = params.effort ?? DEFAULT_LLM_EFFORT;
   const childEnv: Record<string, string | undefined> = { ...(params.env ?? process.env) };
 
   if (cli === "agy") {
@@ -911,6 +1028,7 @@ export function buildCliReaderInvocation(params: {
     if (model) {
       args.push("--model", model);
     }
+    args.push("--effort", effort);
     args.push("-p", `${ISOLATED_SYSTEM_PROMPT}\n\n${userPrompt}`);
     return {
       command: "agy",
@@ -939,6 +1057,7 @@ export function buildCliReaderInvocation(params: {
     if (model) {
       args.push("--model", model);
     }
+    args.push("--effort", effort);
     return {
       command: "claude",
       args,
@@ -953,6 +1072,8 @@ export function buildCliReaderInvocation(params: {
     "--sandbox",
     "read-only",
     "--skip-git-repo-check",
+    "-c",
+    `model_reasoning_effort=${effort}`,
     ...(model ? ["--model", model] : []),
     "-",
   ];
@@ -1073,6 +1194,7 @@ export async function runIsolatedCliDigest(
   const invocation = buildCliReaderInvocation({
     cli: config.cli,
     ...(config.model !== undefined ? { model: config.model } : {}),
+    ...(config.effort !== undefined ? { effort: config.effort } : {}),
     userPrompt,
     ...(input.env !== undefined ? { env: input.env } : {}),
   });
@@ -1089,9 +1211,18 @@ export async function runIsolatedCliDigest(
     });
 
     if (runResult.exitCode !== 0) {
+      const combined = `${runResult.stderr}\n${runResult.stdout}`.trim();
       const detail = (runResult.stderr || runResult.stdout).trim().slice(0, 400);
+      const isUnknownAgyModel =
+        config.cli === "agy" &&
+        /unknown model|invalid model|unsupported model|unrecognized model|model.*not found|no such model|available models/i.test(
+          combined,
+        );
+      const hint = isUnknownAgyModel
+        ? ' (Hint: run "agy models" to list available models, then pass --model <name> or configure .agentroll/reader.json)'
+        : "";
       throw new Error(
-        `Isolated 0-tools CLI reader "${config.cli}" failed with exit code ${String(runResult.exitCode)}${detail ? `: ${detail}` : ""}`,
+        `Isolated 0-tools CLI reader "${config.cli}" failed with exit code ${String(runResult.exitCode)}${detail ? `: ${detail}` : ""}${hint}`,
       );
     }
 
