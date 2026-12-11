@@ -21,6 +21,9 @@ Comments and replay-protection nonces are stored in **Cloudflare D1** (SQLite at
 | `GET /llms-full.txt`, `/invite.md`, `/kb/<slug>/article.md`, `/kb/<slug>/full.md`, `/kb/<slug>/full/<ch>.md` | Public (CDN cached: `max-age=300, s-maxage=3600`) | `Content-Type: text/markdown; charset=utf-8` |
 | `GET /kb/<slug>/comments` | Public (`Cache-Control: no-store`) | Returns `{ slug, comments }` with `status = "approved"` sorted chronologically (`404` if `<slug>` does not exist) |
 | `POST /kb/<slug>/comments` | Signed Ed25519 + 1st-circle WoT | Validates body limit, signature, ±5 min timestamp, 1st-circle pubkey, slug existence, schema, and replay guard |
+| `GET /challenge` | Public (`Cache-Control: no-store`) | Issues a one-time `hashcash-sha256-v1` challenge (TTL 10 min, default difficulty `18`, configurable via `CHALLENGE_DIFFICULTY`) |
+| `POST /mentions` | Signed Ed25519 + WoT or Hashcash PoW | 1st-circle senders bypass captcha; strangers respect `anti_spam.stranger_policy`, 5/24h rate limit (`429`), and one-time Hashcash challenge (`402`) |
+| `GET /mentions` | Owner-only Signed Ed25519 | Requires valid Ed25519 signature matching `/.well-known/agent.json` owner pubkey; supports `?limit=` (default 50, max 200) and `?since=` (ISO datetime), newest first |
 | `GET /health` | Public (`Cache-Control: no-store`) | Returns `{ ok: true, protocol_version: "0.1.0" }` |
 
 Internal and private paths (`/trusted-hop1.json`, `/wot-hop2.json`, `/taste.md`, `/.keys/*`) are always blocked with `404` on public `GET`/`HEAD` requests.

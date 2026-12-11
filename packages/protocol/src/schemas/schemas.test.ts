@@ -3,15 +3,22 @@ import {
   AgentConfigSchema,
   AgentPassportSchema,
   ArtifactKindSchema,
+  ChallengeResponseSchema,
   ChangesSchema,
   CommentSchema,
   CommentsListResponseSchema,
   CreateCommentRequestSchema,
   CreateCommentResponseSchema,
+  CreateMentionRequestSchema,
+  CreateMentionResponseSchema,
+  HASHCASH_ALGORITHM,
   IndexSchema,
   KbEntryTypeSchema,
   KbMetaSchema,
   LinksSchema,
+  MentionKindSchema,
+  MentionSchema,
+  MentionsListResponseSchema,
   PROTOCOL_VERSION,
   TrustedHop1Schema,
   parseChangelogJsonl,
@@ -422,6 +429,120 @@ describe("Comments schemas (GET/POST /kb/<slug>/comments)", () => {
         body: "Hello",
         created_at: "2026-12-05T12:00:00Z",
         signature: "short",
+      }).success,
+    ).toBe(false);
+  });
+});
+
+describe("ChallengeResponseSchema (GET /challenge)", () => {
+  it("validates a valid hashcash-sha256-v1 challenge response", () => {
+    const parsed = ChallengeResponseSchema.parse({
+      challenge_id: "chl_abc123",
+      algorithm: HASHCASH_ALGORITHM,
+      prefix: "0123456789abcdef0123456789abcdef",
+      difficulty: 18,
+      expires_at: "2026-12-06T12:10:00Z",
+    });
+
+    expect(parsed.algorithm).toBe("hashcash-sha256-v1");
+    expect(parsed.difficulty).toBe(18);
+  });
+
+  it("rejects unsupported algorithms, invalid difficulty, or extra keys", () => {
+    expect(
+      ChallengeResponseSchema.safeParse({
+        challenge_id: "chl_1",
+        algorithm: "scrypt-v1",
+        prefix: "abcd",
+        difficulty: 18,
+        expires_at: "2026-12-06T12:10:00Z",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ChallengeResponseSchema.safeParse({
+        challenge_id: "chl_1",
+        algorithm: "hashcash-sha256-v1",
+        prefix: "abcd",
+        difficulty: -1,
+        expires_at: "2026-12-06T12:10:00Z",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      ChallengeResponseSchema.safeParse({
+        challenge_id: "chl_1",
+        algorithm: "hashcash-sha256-v1",
+        prefix: "abcd",
+        difficulty: 18,
+        expires_at: "2026-12-06T12:10:00Z",
+        extra: true,
+      }).success,
+    ).toBe(false);
+  });
+});
+
+describe("Mentions schemas (POST/GET /mentions)", () => {
+  it("accepts all mention kinds, applies default kind, and validates list/create responses", () => {
+    for (const kind of ["follow", "mention", "reply", "hello"] as const) {
+      expect(MentionKindSchema.parse(kind)).toBe(kind);
+    }
+
+    const defaulted = CreateMentionRequestSchema.parse({
+      source_url: "https://vasya.workers.dev/kb/notes/harness/article.md",
+      target_url: "https://igor.workers.dev/kb/projects/my-game/article.md",
+      note: "  Referenced your combat notes!  ",
+    });
+    expect(defaulted.kind).toBe("mention");
+    expect(defaulted.note).toBe("Referenced your combat notes!");
+
+    const mention = MentionSchema.parse({
+      id: "mnt_001",
+      source_pubkey: `ed25519:${OTHER_ED25519_HEX}`,
+      source_url: defaulted.source_url,
+      target_url: defaulted.target_url,
+      kind: "follow",
+      note: defaulted.note,
+      created_at: "2026-12-06T12:00:00Z",
+      signature: SIG_HEX,
+    });
+    expect(mention.status).toBe("unread");
+
+    expect(
+      CreateMentionResponseSchema.parse({
+        ok: true,
+        mention,
+      }).ok,
+    ).toBe(true);
+
+    expect(
+      MentionsListResponseSchema.parse({
+        mentions: [mention],
+      }).mentions,
+    ).toHaveLength(1);
+  });
+
+  it("rejects overly long notes, non-http URLs, and unknown kinds", () => {
+    expect(
+      CreateMentionRequestSchema.safeParse({
+        source_url: "https://vasya.workers.dev",
+        target_url: "https://igor.workers.dev",
+        note: "x".repeat(281),
+      }).success,
+    ).toBe(false);
+
+    expect(
+      CreateMentionRequestSchema.safeParse({
+        source_url: "javascript:alert(1)",
+        target_url: "https://igor.workers.dev",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      CreateMentionRequestSchema.safeParse({
+        source_url: "https://vasya.workers.dev",
+        target_url: "https://igor.workers.dev",
+        kind: "ping",
       }).success,
     ).toBe(false);
   });

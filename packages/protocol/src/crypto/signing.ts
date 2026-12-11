@@ -9,6 +9,8 @@ import {
 export const AGENT_HEADER_PUBKEY = "X-Agent-Pubkey" as const;
 export const AGENT_HEADER_TIMESTAMP = "X-Agent-Timestamp" as const;
 export const AGENT_HEADER_SIGNATURE = "X-Agent-Signature" as const;
+export const AGENT_HEADER_CHALLENGE_ID = "X-Agent-Challenge-Id" as const;
+export const AGENT_HEADER_CHALLENGE_NONCE = "X-Agent-Challenge-Nonce" as const;
 
 /** Default allowed clock skew for signed requests: ±5 minutes (300 seconds). */
 export const DEFAULT_TIMESTAMP_TOLERANCE_SECONDS = 300;

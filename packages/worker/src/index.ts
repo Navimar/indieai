@@ -1,18 +1,40 @@
 import {
+  AGENT_HEADER_CHALLENGE_ID,
+  AGENT_HEADER_CHALLENGE_NONCE,
   AGENT_HEADER_SIGNATURE,
   CreateCommentRequestSchema,
+  CreateMentionRequestSchema,
   DEFAULT_TIMESTAMP_TOLERANCE_SECONDS,
   Ed25519IdSchema,
+  HASHCASH_ALGORITHM,
+  Hex32Schema,
   IndexSchema,
+  IsoDateTimeSchema,
   PROTOCOL_VERSION,
   SlugSchema,
+  StrangerPolicySchema,
+  bytesToHex,
   verifySignedRequest,
+  type ChallengeResponse,
   type Comment,
   type CommentsListResponse,
   type CreateCommentResponse,
+  type CreateMentionResponse,
+  type Mention,
+  type MentionsListResponse,
+  type StrangerPolicy,
   type TrustedHop1Document,
 } from "@agentroll/protocol";
-import { listApprovedComments, saveCommentWithReplayGuard } from "./storage.js";
+import {
+  countRecentMentionsByPubkey,
+  createChallenge,
+  isMentionSignatureReplayed,
+  listApprovedComments,
+  listMentions,
+  saveCommentWithReplayGuard,
+  saveMentionWithReplayGuard,
+  verifyAndConsumeChallenge,
+} from "./storage.js";
 import type {
   ExecutionContextLike,
   WorkerEnv,
@@ -32,6 +54,13 @@ export type {
 } from "./types.js";
 
 export const DEFAULT_MAX_COMMENT_BODY_BYTES = 8 * 1024;
+export const DEFAULT_CHALLENGE_DIFFICULTY = 18;
+export const DEFAULT_CHALLENGE_TTL_SECONDS = 10 * 60;
+export const DEFAULT_STRANGER_MENTIONS_PER_24H = 5;
+export const DEFAULT_MENTIONS_LIMIT = 50;
+export const MAX_MENTIONS_LIMIT = 200;
+
+const MAX_CONFIGURABLE_CHALLENGE_DIFFICULTY = 32;
 const COMMENTS_ROUTE_REGEX = /^\/kb\/(.+)\/comments$/;
 const INTERNAL_ASSET_PATHS = new Set([
   "/trusted-hop1.json",
@@ -77,6 +106,18 @@ function errorResponse(
   return jsonResponse({ error, message }, status, extraHeaders);
 }
 
+function challengeRequiredResponse(message: string): Response {
+  return jsonResponse(
+    {
+      error: "challenge_required",
+      message,
+      challenge_endpoint: "/challenge",
+      algorithm: HASHCASH_ALGORITHM,
+    },
+    402,
+  );
+}
+
 function resolveContentType(pathname: string): string | null {
   const lower = pathname.toLowerCase();
   if (lower === "/" || lower.endsWith(".html") || lower.endsWith(".htm")) {
@@ -112,6 +153,43 @@ function resolveMaxBodyBytes(env: WorkerEnv | undefined, options?: WorkerOptions
     }
   }
   return DEFAULT_MAX_COMMENT_BODY_BYTES;
+}
+
+function resolveChallengeDifficulty(
+  env: WorkerEnv | undefined,
+  options?: WorkerOptions,
+): number {
+  if (
+    options?.challengeDifficulty !== undefined &&
+    Number.isInteger(options.challengeDifficulty) &&
+    options.challengeDifficulty >= 0 &&
+    options.challengeDifficulty <= MAX_CONFIGURABLE_CHALLENGE_DIFFICULTY
+  ) {
+    return options.challengeDifficulty;
+  }
+  const raw = env?.CHALLENGE_DIFFICULTY?.trim();
+  if (raw && /^\d+$/.test(raw)) {
+    const parsed = Number.parseInt(raw, 10);
+    if (
+      Number.isInteger(parsed) &&
+      parsed >= 0 &&
+      parsed <= MAX_CONFIGURABLE_CHALLENGE_DIFFICULTY
+    ) {
+      return parsed;
+    }
+  }
+  return DEFAULT_CHALLENGE_DIFFICULTY;
+}
+
+function resolveChallengeTtlSeconds(options?: WorkerOptions): number {
+  if (
+    options?.challengeTtlSeconds !== undefined &&
+    Number.isInteger(options.challengeTtlSeconds) &&
+    options.challengeTtlSeconds > 0
+  ) {
+    return options.challengeTtlSeconds;
+  }
+  return DEFAULT_CHALLENGE_TTL_SECONDS;
 }
 
 async function readBodyWithLimit(
@@ -224,6 +302,67 @@ async function loadTrustedHop1Pubkeys(
   return parseTrustedPubkeys(await res.text());
 }
 
+interface NodePassportMetadata {
+  ownerPubkey: string | null;
+  strangerPolicy: StrangerPolicy;
+}
+
+async function loadNodePassportMetadata(
+  env: WorkerEnv | undefined,
+  requestUrl: string,
+): Promise<NodePassportMetadata> {
+  const fallback: NodePassportMetadata = {
+    ownerPubkey: null,
+    strangerPolicy: "captcha",
+  };
+  if (!env?.ASSETS) {
+    return fallback;
+  }
+
+  const res = await env.ASSETS.fetch(
+    new Request(new URL("/.well-known/agent.json", requestUrl)),
+  );
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    return fallback;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await res.text());
+  } catch {
+    return fallback;
+  }
+
+  if (typeof parsed !== "object" || parsed === null) {
+    return fallback;
+  }
+
+  const doc = parsed as {
+    id?: unknown;
+    keys?: { signing_ed25519?: unknown };
+    anti_spam?: { stranger_policy?: unknown };
+  };
+
+  const policyCheck = StrangerPolicySchema.safeParse(doc.anti_spam?.stranger_policy);
+  const strangerPolicy: StrangerPolicy = policyCheck.success ? policyCheck.data : "captcha";
+
+  const idCheck = Ed25519IdSchema.safeParse(doc.id);
+  const signingKeyCheck = Hex32Schema.safeParse(doc.keys?.signing_ed25519);
+
+  let ownerPubkey: string | null = null;
+  if (idCheck.success && signingKeyCheck.success) {
+    const derived = `ed25519:${signingKeyCheck.data}`;
+    ownerPubkey = idCheck.data === derived ? idCheck.data : null;
+  } else if (idCheck.success && doc.keys?.signing_ed25519 === undefined) {
+    ownerPubkey = idCheck.data;
+  } else if (signingKeyCheck.success && doc.id === undefined) {
+    ownerPubkey = `ed25519:${signingKeyCheck.data}`;
+  }
+
+  return { ownerPubkey, strangerPolicy };
+}
+
 async function slugExists(
   env: WorkerEnv | undefined,
   slug: string,
@@ -303,6 +442,46 @@ async function handleStaticAsset(
     statusText: assetRes.statusText,
     headers,
   });
+}
+
+async function handleGetChallenge(
+  env: WorkerEnv | undefined,
+  options?: WorkerOptions,
+): Promise<Response> {
+  if (!env?.DB) {
+    return errorResponse(503, "storage_unavailable", "Database binding (DB) is not configured");
+  }
+
+  const nowMs = options?.now ? options.now() : Date.now();
+  const nowSeconds = Math.floor(nowMs / 1000);
+  const ttlSeconds = resolveChallengeTtlSeconds(options);
+  const expiresAtSeconds = nowSeconds + ttlSeconds;
+  const difficulty = resolveChallengeDifficulty(env, options);
+
+  const challengeId = `chl_${crypto.randomUUID().replace(/-/g, "")}`;
+  const prefixBytes = new Uint8Array(16);
+  crypto.getRandomValues(prefixBytes);
+  const prefix = bytesToHex(prefixBytes);
+
+  await createChallenge(
+    env.DB,
+    {
+      id: challengeId,
+      prefix,
+      difficulty,
+      expiresAtSeconds,
+    },
+    nowSeconds,
+  );
+
+  const responseBody: ChallengeResponse = {
+    challenge_id: challengeId,
+    algorithm: HASHCASH_ALGORITHM,
+    prefix,
+    difficulty,
+    expires_at: new Date(expiresAtSeconds * 1000).toISOString(),
+  };
+  return jsonResponse(responseBody, 200);
 }
 
 async function handleGetComments(
@@ -434,6 +613,247 @@ async function handlePostComment(
   return jsonResponse(responseBody, 201);
 }
 
+async function handleGetMentions(
+  request: Request,
+  url: URL,
+  env: WorkerEnv | undefined,
+  options?: WorkerOptions,
+): Promise<Response> {
+  const nowMs = options?.now ? options.now() : Date.now();
+  const nowSeconds = Math.floor(nowMs / 1000);
+  const toleranceSeconds =
+    options?.timestampToleranceSeconds ?? DEFAULT_TIMESTAMP_TOLERANCE_SECONDS;
+
+  const verification = await verifySignedRequest({
+    method: "GET",
+    path: url.pathname,
+    body: "",
+    headers: request.headers,
+    nowSeconds,
+    toleranceSeconds,
+  });
+
+  if (!verification.valid) {
+    return errorResponse(401, verification.reason, verification.message);
+  }
+
+  const { ownerPubkey } = await loadNodePassportMetadata(env, request.url);
+  if (!ownerPubkey || verification.agentId !== ownerPubkey) {
+    return errorResponse(
+      403,
+      "forbidden",
+      "Only the node owner is authorized to read /mentions",
+    );
+  }
+
+  let limit = DEFAULT_MENTIONS_LIMIT;
+  const rawLimit = url.searchParams.get("limit");
+  if (rawLimit !== null && rawLimit !== "") {
+    if (!/^\d+$/.test(rawLimit)) {
+      return errorResponse(
+        400,
+        "invalid_query",
+        "Query parameter 'limit' must be a positive integer",
+      );
+    }
+    const parsedLimit = Number.parseInt(rawLimit, 10);
+    if (!Number.isSafeInteger(parsedLimit) || parsedLimit <= 0) {
+      return errorResponse(
+        400,
+        "invalid_query",
+        "Query parameter 'limit' must be a positive integer",
+      );
+    }
+    limit = Math.min(parsedLimit, MAX_MENTIONS_LIMIT);
+  }
+
+  let sinceIso: string | undefined;
+  const rawSince = url.searchParams.get("since");
+  if (rawSince !== null && rawSince !== "") {
+    const parsedSince = IsoDateTimeSchema.safeParse(rawSince);
+    if (!parsedSince.success) {
+      return errorResponse(
+        400,
+        "invalid_query",
+        "Query parameter 'since' must be a valid ISO-8601 datetime",
+      );
+    }
+    sinceIso = new Date(parsedSince.data).toISOString();
+  }
+
+  if (!env?.DB) {
+    return errorResponse(503, "storage_unavailable", "Database binding (DB) is not configured");
+  }
+
+  const mentions = await listMentions(env.DB, {
+    limit,
+    ...(sinceIso !== undefined ? { sinceIso } : {}),
+  });
+  const responseBody: MentionsListResponse = { mentions };
+  return jsonResponse(responseBody, 200);
+}
+
+async function handlePostMention(
+  request: Request,
+  pathname: string,
+  env: WorkerEnv | undefined,
+  options?: WorkerOptions,
+): Promise<Response> {
+  const rawContentType = request.headers.get("content-type");
+  if (rawContentType) {
+    const mediaType = rawContentType.split(";")[0]?.trim().toLowerCase() ?? "";
+    if (mediaType && mediaType !== "application/json") {
+      return errorResponse(415, "unsupported_media_type", "Expected Content-Type: application/json");
+    }
+  }
+
+  const maxBodyBytes = resolveMaxBodyBytes(env, options);
+  const bodyRead = await readBodyWithLimit(request, maxBodyBytes);
+  if (!bodyRead.ok) {
+    return errorResponse(
+      413,
+      "payload_too_large",
+      `Request body exceeds the ${maxBodyBytes}-byte limit`,
+    );
+  }
+
+  const nowMs = options?.now ? options.now() : Date.now();
+  const nowSeconds = Math.floor(nowMs / 1000);
+  const toleranceSeconds =
+    options?.timestampToleranceSeconds ?? DEFAULT_TIMESTAMP_TOLERANCE_SECONDS;
+
+  const verification = await verifySignedRequest({
+    method: "POST",
+    path: pathname,
+    body: bodyRead.bytes,
+    headers: request.headers,
+    nowSeconds,
+    toleranceSeconds,
+  });
+
+  if (!verification.valid) {
+    return errorResponse(401, verification.reason, verification.message);
+  }
+
+  const trustedPubkeys = await loadTrustedHop1Pubkeys(env, request.url);
+  const isTrusted = trustedPubkeys.has(verification.agentId);
+
+  let strangerPolicy: StrangerPolicy = "captcha";
+  if (!isTrusted) {
+    const metadata = await loadNodePassportMetadata(env, request.url);
+    strangerPolicy = metadata.strangerPolicy;
+    if (strangerPolicy === "reject") {
+      return errorResponse(
+        403,
+        "stranger_rejected",
+        "Node anti_spam.stranger_policy is set to reject untrusted senders",
+      );
+    }
+  }
+
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(utf8Decoder.decode(bodyRead.bytes));
+  } catch {
+    return errorResponse(400, "invalid_json", "Request body must be valid UTF-8 JSON");
+  }
+
+  const parsedPayload = CreateMentionRequestSchema.safeParse(parsedJson);
+  if (!parsedPayload.success) {
+    return errorResponse(
+      400,
+      "invalid_payload",
+      parsedPayload.error.issues
+        .map((issue) => `${issue.path.join(".") || "<root>"}: ${issue.message}`)
+        .join("; "),
+    );
+  }
+
+  if (!env?.DB) {
+    return errorResponse(503, "storage_unavailable", "Database binding (DB) is not configured");
+  }
+
+  const signature = request.headers.get(AGENT_HEADER_SIGNATURE)!.trim();
+  if (await isMentionSignatureReplayed(env.DB, signature)) {
+    return errorResponse(
+      409,
+      "replay_detected",
+      "Signed request has already been processed",
+    );
+  }
+
+  if (!isTrusted) {
+    const windowStartIso = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
+    const recentCount = await countRecentMentionsByPubkey(
+      env.DB,
+      verification.agentId,
+      windowStartIso,
+    );
+    if (recentCount >= DEFAULT_STRANGER_MENTIONS_PER_24H) {
+      return errorResponse(
+        429,
+        "rate_limit_exceeded",
+        `Rate limit exceeded: untrusted senders may submit at most ${DEFAULT_STRANGER_MENTIONS_PER_24H} mentions per 24 hours`,
+      );
+    }
+
+    if (strangerPolicy === "captcha") {
+      const challengeId = request.headers.get(AGENT_HEADER_CHALLENGE_ID)?.trim();
+      const challengeNonce = request.headers.get(AGENT_HEADER_CHALLENGE_NONCE)?.trim();
+      if (!challengeId || !challengeNonce) {
+        return challengeRequiredResponse(
+          `Untrusted senders must provide ${AGENT_HEADER_CHALLENGE_ID} and ${AGENT_HEADER_CHALLENGE_NONCE} headers`,
+        );
+      }
+
+      const consumed = await verifyAndConsumeChallenge(env.DB, {
+        challengeId,
+        nonce: challengeNonce,
+        nowSeconds,
+      });
+
+      if (!consumed.ok) {
+        const message =
+          consumed.reason === "invalid_solution"
+            ? "Invalid hashcash proof-of-work solution"
+            : consumed.reason === "already_used"
+              ? "Hashcash challenge has already been used"
+              : "Hashcash challenge not found or expired";
+        return challengeRequiredResponse(message);
+      }
+    }
+  }
+
+  const payload = parsedPayload.data;
+  const mention: Mention = {
+    id: `mnt_${crypto.randomUUID().replace(/-/g, "")}`,
+    source_pubkey: verification.agentId,
+    source_url: payload.source_url,
+    target_url: payload.target_url,
+    kind: payload.kind,
+    ...(payload.note ? { note: payload.note } : {}),
+    created_at: new Date(nowMs).toISOString(),
+    signature,
+    status: "unread",
+  };
+
+  const saved = await saveMentionWithReplayGuard(env.DB, mention, {
+    nowSeconds,
+    expiresAtSeconds: verification.timestamp + toleranceSeconds,
+  });
+
+  if (!saved.ok) {
+    return errorResponse(
+      409,
+      "replay_detected",
+      "Signed request has already been processed",
+    );
+  }
+
+  const responseBody: CreateMentionResponse = { ok: true, mention };
+  return jsonResponse(responseBody, 201);
+}
+
 export function createWorker(options?: WorkerOptions) {
   return {
     async fetch(
@@ -454,6 +874,27 @@ export function createWorker(options?: WorkerOptions) {
         return request.method === "HEAD"
           ? new Response(null, { status: res.status, headers: res.headers })
           : res;
+      }
+
+      if (pathname === "/challenge") {
+        if (request.method === "GET") {
+          return handleGetChallenge(env, options);
+        }
+        return errorResponse(405, "method_not_allowed", "Only GET is allowed", {
+          allow: "GET",
+        });
+      }
+
+      if (pathname === "/mentions") {
+        if (request.method === "GET") {
+          return handleGetMentions(request, url, env, options);
+        }
+        if (request.method === "POST") {
+          return handlePostMention(request, pathname, env, options);
+        }
+        return errorResponse(405, "method_not_allowed", "Only GET and POST are allowed", {
+          allow: "GET, POST",
+        });
       }
 
       const commentsMatch = COMMENTS_ROUTE_REGEX.exec(pathname);

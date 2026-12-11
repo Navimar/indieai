@@ -4,19 +4,32 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import {
+  AGENT_HEADER_CHALLENGE_ID,
+  AGENT_HEADER_CHALLENGE_NONCE,
   AGENT_HEADER_SIGNATURE,
+  ChallengeResponseSchema,
   CommentsListResponseSchema,
   CreateCommentResponseSchema,
+  CreateMentionResponseSchema,
+  HASHCASH_ALGORITHM,
+  MentionsListResponseSchema,
   createSignedHeaders,
   formatAgentId,
   generateSerializedEd25519KeyPair,
+  generateSerializedX25519KeyPair,
   PROTOCOL_VERSION,
+  solveHashcash,
+  verifyHashcash,
+  type AgentPassport,
   type IndexDocument,
+  type StrangerPolicy,
   type TrustedHop1Document,
 } from "@agentroll/protocol";
 import {
   createWorker,
+  DEFAULT_CHALLENGE_DIFFICULTY,
   DEFAULT_MAX_COMMENT_BODY_BYTES,
+  DEFAULT_STRANGER_MENTIONS_PER_24H,
   type AssetsFetcher,
   type D1Database,
   type D1PreparedStatement,
@@ -25,18 +38,23 @@ import {
 } from "./index.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const MIGRATION_SQL = readFileSync(
+const MIGRATION_0001_SQL = readFileSync(
   resolve(__dirname, "../migrations/0001_init.sql"),
+  "utf8",
+);
+const MIGRATION_0002_SQL = readFileSync(
+  resolve(__dirname, "../migrations/0002_challenges_mentions.sql"),
   "utf8",
 );
 
 /**
  * In-memory Cloudflare D1 adapter backed by Node's built-in `node:sqlite`.
- * Executes the real SQL migration (`migrations/0001_init.sql`) and queries.
+ * Executes the real SQL migrations (`0001_init.sql`, `0002_challenges_mentions.sql`) and queries.
  */
 function createSqliteD1(): { db: D1Database; sqlite: DatabaseSync } {
   const sqlite = new DatabaseSync(":memory:");
-  sqlite.exec(MIGRATION_SQL);
+  sqlite.exec(MIGRATION_0001_SQL);
+  sqlite.exec(MIGRATION_0002_SQL);
 
   const makeStatement = (
     query: string,
@@ -131,10 +149,48 @@ async function setupFixture(options?: {
   extraAssets?: Record<string, string>;
   omitTrustedHop1Asset?: boolean;
   trustedHop1EnvVar?: string;
+  strangerPolicy?: StrangerPolicy;
+  challengeDifficulty?: number;
+  challengeDifficultyEnvVar?: string;
+  omitAgentPassportAsset?: boolean;
 }) {
+  const owner = await createTestIdentity();
+  const ownerX25519 = await generateSerializedX25519KeyPair();
   const friend = await createTestIdentity();
   const secondFriend = await createTestIdentity();
   const stranger = await createTestIdentity();
+
+  const passport: AgentPassport = {
+    protocol_version: PROTOCOL_VERSION,
+    id: owner.agentId,
+    name: "Igor",
+    handle: "igor",
+    base_url: "https://igor.workers.dev",
+    moved_to: null,
+    keys: {
+      signing_ed25519: owner.publicKeyHex,
+      encryption_x25519: ownerX25519.publicKey,
+    },
+    endpoints: {
+      llms_txt: "/llms.txt",
+      llms_full_txt: "/llms-full.txt",
+      index: "/index.json",
+      changes: "/changes.json",
+      links: "/links.json",
+      comments: "/kb/<slug>/comments",
+      inbox: "/inbox",
+      mentions: "/mentions",
+      challenge: "/challenge",
+    },
+    anti_spam: {
+      trusted_hops: 2,
+      stranger_policy: options?.strangerPolicy ?? "captcha",
+      supported_challenges: [HASHCASH_ALGORITHM],
+    },
+    offers: [],
+    asks: [],
+    updated_at: "2026-12-05T08:00:00Z",
+  };
 
   const indexDoc: IndexDocument = {
     generated_at: "2026-12-05T08:00:00Z",
@@ -200,7 +256,9 @@ async function setupFixture(options?: {
 
   const assetFiles: Record<string, string> = {
     "/index.html": "<!doctype html><html><head><title>Igor</title></head><body><h1>Igor</h1></body></html>\n",
-    "/.well-known/agent.json": JSON.stringify({ protocol_version: PROTOCOL_VERSION }),
+    ...(options?.omitAgentPassportAsset
+      ? {}
+      : { "/.well-known/agent.json": JSON.stringify(passport) }),
     "/llms.txt": "# Igor's KB\n\n- /kb/projects/my-game/article.md\n",
     "/llms-full.txt": "# Full dump\n",
     "/index.json": JSON.stringify(indexDoc),
@@ -229,17 +287,22 @@ async function setupFixture(options?: {
     ...(options?.trustedHop1EnvVar !== undefined
       ? { TRUSTED_HOP1_JSON: options.trustedHop1EnvVar }
       : {}),
+    ...(options?.challengeDifficultyEnvVar !== undefined
+      ? { CHALLENGE_DIFFICULTY: options.challengeDifficultyEnvVar }
+      : {}),
   };
 
   const worker = createWorker({
     now: () => currentTimeMs,
     maxBodyBytes: options?.maxBodyBytes,
+    challengeDifficulty: options?.challengeDifficulty,
   });
 
   return {
     worker,
     env,
     sqlite,
+    owner,
     friend,
     secondFriend,
     stranger,
@@ -1026,6 +1089,757 @@ describe("Cloudflare Worker v0.1", () => {
       const noDbEnv: WorkerEnv = { ASSETS: env.ASSETS };
       const noDbGet = await worker.fetch(new Request(`https://igor.workers.dev${path}`), noDbEnv);
       expect(noDbGet.status).toBe(503);
+    });
+  });
+
+  describe("GET /challenge (Hashcash)", () => {
+    it("issues a hashcash-sha256-v1 challenge with default difficulty 18 and 10-min TTL, and cleans up expired rows", async () => {
+      const { worker, env, sqlite, getNowSeconds, advanceTimeSeconds } = await setupFixture();
+
+      const res1 = await worker.fetch(new Request("https://igor.workers.dev/challenge"), env);
+      expect(res1.status).toBe(200);
+      expect(res1.headers.get("content-type")).toBe("application/json; charset=utf-8");
+      expect(res1.headers.get("cache-control")).toBe("no-store");
+
+      const ch1 = ChallengeResponseSchema.parse(await res1.json());
+      expect(ch1.algorithm).toBe(HASHCASH_ALGORITHM);
+      expect(ch1.difficulty).toBe(DEFAULT_CHALLENGE_DIFFICULTY);
+      expect(ch1.prefix).toMatch(/^[0-9a-f]{32}$/);
+      expect(Date.parse(ch1.expires_at)).toBe((getNowSeconds() + 600) * 1000);
+
+      // Advance past TTL and request another challenge -> expired row is cleaned up
+      advanceTimeSeconds(601);
+      const res2 = await worker.fetch(new Request("https://igor.workers.dev/challenge"), env);
+      expect(res2.status).toBe(200);
+      const ch2 = ChallengeResponseSchema.parse(await res2.json());
+      expect(ch2.challenge_id).not.toBe(ch1.challenge_id);
+      expect(ch2.prefix).not.toBe(ch1.prefix);
+
+      const rows = sqlite.prepare("SELECT id FROM challenges").all() as Array<{ id: string }>;
+      expect(rows.map((r) => r.id)).toEqual([ch2.challenge_id]);
+    });
+
+    it("respects CHALLENGE_DIFFICULTY env var, rejects non-GET with 405, and returns 503 without DB", async () => {
+      const { worker, env } = await setupFixture({ challengeDifficultyEnvVar: "10" });
+
+      const res = await worker.fetch(new Request("https://igor.workers.dev/challenge"), env);
+      expect(res.status).toBe(200);
+      const ch = ChallengeResponseSchema.parse(await res.json());
+      expect(ch.difficulty).toBe(10);
+
+      const postRes = await worker.fetch(
+        new Request("https://igor.workers.dev/challenge", { method: "POST" }),
+        env,
+      );
+      expect(postRes.status).toBe(405);
+      expect(postRes.headers.get("allow")).toBe("GET");
+
+      const noDbRes = await worker.fetch(
+        new Request("https://igor.workers.dev/challenge"),
+        { ASSETS: env.ASSETS },
+      );
+      expect(noDbRes.status).toBe(503);
+    });
+  });
+
+  describe("POST /mentions", () => {
+    it("allows a 1st-circle friend without Hashcash challenge and without outbound HTTP", async () => {
+      const { worker, env, friend, getNowSeconds } = await setupFixture();
+      const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+      try {
+        const path = "/mentions";
+        const body = JSON.stringify({
+          source_url: "https://vasya.workers.dev/kb/notes/harness/article.md",
+          target_url: "https://igor.workers.dev/kb/projects/my-game/article.md",
+          note: "Linked your combat design notes!",
+        });
+        const headers = await createSignedHeaders({
+          method: "POST",
+          path,
+          body,
+          publicKeyHex: friend.publicKeyHex,
+          privateKey: friend.privateKey,
+          timestamp: getNowSeconds(),
+        });
+
+        const res = await worker.fetch(
+          new Request(`https://igor.workers.dev${path}`, {
+            method: "POST",
+            headers: { "content-type": "application/json", ...headers },
+            body,
+          }),
+          env,
+        );
+
+        expect(res.status).toBe(201);
+        const created = CreateMentionResponseSchema.parse(await res.json());
+        expect(created.ok).toBe(true);
+        expect(created.mention.source_pubkey).toBe(friend.agentId);
+        expect(created.mention.kind).toBe("mention");
+        expect(created.mention.note).toBe("Linked your combat design notes!");
+        expect(created.mention.status).toBe("unread");
+        expect(created.mention.signature).toBe(headers[AGENT_HEADER_SIGNATURE]);
+
+        // Zero outbound HTTP calls during POST /mentions
+        expect(fetchSpy).not.toHaveBeenCalled();
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    });
+
+    it("requires a valid one-time Hashcash challenge for strangers, rejects reuse/expiry/invalid PoW", async () => {
+      const { worker, env, stranger, getNowSeconds, advanceTimeSeconds } = await setupFixture({
+        challengeDifficultyEnvVar: "8",
+      });
+      const path = "/mentions";
+
+      // 1. Stranger without challenge headers -> 402 challenge_required
+      const body1 = JSON.stringify({
+        source_url: "https://stranger.example/kb/hello/article.md",
+        target_url: "https://igor.workers.dev/kb/projects/my-game/article.md",
+        kind: "hello",
+        note: "Hi from outside 1st circle!",
+      });
+      const sig1 = await createSignedHeaders({
+        method: "POST",
+        path,
+        body: body1,
+        publicKeyHex: stranger.publicKeyHex,
+        privateKey: stranger.privateKey,
+        timestamp: getNowSeconds(),
+      });
+      const missingChallengeRes = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json", ...sig1 },
+          body: body1,
+        }),
+        env,
+      );
+      expect(missingChallengeRes.status).toBe(402);
+      const missingChallengeJson = (await missingChallengeRes.json()) as {
+        error: string;
+        challenge_endpoint: string;
+      };
+      expect(missingChallengeJson.error).toBe("challenge_required");
+      expect(missingChallengeJson.challenge_endpoint).toBe("/challenge");
+
+      // 2. Request a challenge from GET /challenge
+      const chRes = await worker.fetch(new Request("https://igor.workers.dev/challenge"), env);
+      expect(chRes.status).toBe(200);
+      const challenge = ChallengeResponseSchema.parse(await chRes.json());
+
+      // 3. Invalid solution -> 402 challenge_required (and does not consume challenge)
+      let badNonce = "definitely-wrong-nonce-0";
+      for (let i = 0; i < 100; i += 1) {
+        const candidate = `definitely-wrong-nonce-${i}`;
+        if (!(await verifyHashcash(challenge.prefix, candidate, challenge.difficulty))) {
+          badNonce = candidate;
+          break;
+        }
+      }
+      const badNonceRes = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...sig1,
+            [AGENT_HEADER_CHALLENGE_ID]: challenge.challenge_id,
+            [AGENT_HEADER_CHALLENGE_NONCE]: badNonce,
+          },
+          body: body1,
+        }),
+        env,
+      );
+      expect(badNonceRes.status).toBe(402);
+      expect((await badNonceRes.json() as { error: string }).error).toBe("challenge_required");
+
+      // 4. Solve challenge legitimately -> 201 Created
+      const solvedNonce = await solveHashcash(challenge.prefix, challenge.difficulty);
+      const okRes = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...sig1,
+            [AGENT_HEADER_CHALLENGE_ID]: challenge.challenge_id,
+            [AGENT_HEADER_CHALLENGE_NONCE]: solvedNonce,
+          },
+          body: body1,
+        }),
+        env,
+      );
+      expect(okRes.status).toBe(201);
+      const created = CreateMentionResponseSchema.parse(await okRes.json());
+      expect(created.mention.source_pubkey).toBe(stranger.agentId);
+      expect(created.mention.kind).toBe("hello");
+
+      // 5. Reusing the exact same challenge with a NEWLY signed request -> 402 challenge_required
+      advanceTimeSeconds(5);
+      const body2 = JSON.stringify({
+        source_url: "https://stranger.example/kb/post-2/article.md",
+        target_url: "https://igor.workers.dev/kb/now/article.md",
+        kind: "mention",
+      });
+      const sig2 = await createSignedHeaders({
+        method: "POST",
+        path,
+        body: body2,
+        publicKeyHex: stranger.publicKeyHex,
+        privateKey: stranger.privateKey,
+        timestamp: getNowSeconds(),
+      });
+      const reusedRes = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...sig2,
+            [AGENT_HEADER_CHALLENGE_ID]: challenge.challenge_id,
+            [AGENT_HEADER_CHALLENGE_NONCE]: solvedNonce,
+          },
+          body: body2,
+        }),
+        env,
+      );
+      expect(reusedRes.status).toBe(402);
+      const reusedJson = (await reusedRes.json()) as { error: string; challenge_endpoint: string };
+      expect(reusedJson.error).toBe("challenge_required");
+      expect(reusedJson.challenge_endpoint).toBe("/challenge");
+
+      // 6. Expired challenge (>10 min) -> 402 challenge_required
+      const expiringChRes = await worker.fetch(
+        new Request("https://igor.workers.dev/challenge"),
+        env,
+      );
+      const expiringCh = ChallengeResponseSchema.parse(await expiringChRes.json());
+      const expiringNonce = await solveHashcash(expiringCh.prefix, expiringCh.difficulty);
+
+      advanceTimeSeconds(601);
+      const sig3 = await createSignedHeaders({
+        method: "POST",
+        path,
+        body: body2,
+        publicKeyHex: stranger.publicKeyHex,
+        privateKey: stranger.privateKey,
+        timestamp: getNowSeconds(),
+      });
+      const expiredChRes = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...sig3,
+            [AGENT_HEADER_CHALLENGE_ID]: expiringCh.challenge_id,
+            [AGENT_HEADER_CHALLENGE_NONCE]: expiringNonce,
+          },
+          body: body2,
+        }),
+        env,
+      );
+      expect(expiredChRes.status).toBe(402);
+      expect((await expiredChRes.json() as { error: string }).error).toBe("challenge_required");
+    });
+
+    it("enforces stranger rate limit (5 mentions per 24h -> 429) and resets after 24h", async () => {
+      const { worker, env, stranger, getNowSeconds, advanceTimeSeconds } = await setupFixture({
+        challengeDifficultyEnvVar: "4",
+      });
+      const path = "/mentions";
+
+      async function sendStrangerMention(idx: number) {
+        const chRes = await worker.fetch(new Request("https://igor.workers.dev/challenge"), env);
+        const ch = ChallengeResponseSchema.parse(await chRes.json());
+        const nonce = await solveHashcash(ch.prefix, ch.difficulty);
+        const body = JSON.stringify({
+          source_url: `https://stranger.example/posts/${idx}`,
+          target_url: "https://igor.workers.dev/kb/projects/my-game/article.md",
+          kind: "mention",
+        });
+        const headers = await createSignedHeaders({
+          method: "POST",
+          path,
+          body,
+          publicKeyHex: stranger.publicKeyHex,
+          privateKey: stranger.privateKey,
+          timestamp: getNowSeconds(),
+        });
+        return worker.fetch(
+          new Request(`https://igor.workers.dev${path}`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              ...headers,
+              [AGENT_HEADER_CHALLENGE_ID]: ch.challenge_id,
+              [AGENT_HEADER_CHALLENGE_NONCE]: nonce,
+            },
+            body,
+          }),
+          env,
+        );
+      }
+
+      for (let i = 1; i <= DEFAULT_STRANGER_MENTIONS_PER_24H; i += 1) {
+        const res = await sendStrangerMention(i);
+        expect(res.status, `mention #${i}`).toBe(201);
+        advanceTimeSeconds(60);
+      }
+
+      // 6th mention within 24 hours -> 429 rate_limit_exceeded
+      const sixthRes = await sendStrangerMention(6);
+      expect(sixthRes.status).toBe(429);
+      expect((await sixthRes.json() as { error: string }).error).toBe("rate_limit_exceeded");
+
+      // Advance >24 hours -> allowed again
+      advanceTimeSeconds(24 * 60 * 60 + 1);
+      const afterWindowRes = await sendStrangerMention(7);
+      expect(afterWindowRes.status).toBe(201);
+    });
+
+    it("enforces anti_spam.stranger_policy='reject' with 403 while still allowing 1st-circle friends", async () => {
+      const { worker, env, friend, stranger, getNowSeconds } = await setupFixture({
+        strangerPolicy: "reject",
+      });
+      const path = "/mentions";
+      const body = JSON.stringify({
+        source_url: "https://node.example/kb/post/article.md",
+        target_url: "https://igor.workers.dev/kb/now/article.md",
+        kind: "follow",
+      });
+
+      const strangerHeaders = await createSignedHeaders({
+        method: "POST",
+        path,
+        body,
+        publicKeyHex: stranger.publicKeyHex,
+        privateKey: stranger.privateKey,
+        timestamp: getNowSeconds(),
+      });
+      const strangerRes = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json", ...strangerHeaders },
+          body,
+        }),
+        env,
+      );
+      expect(strangerRes.status).toBe(403);
+      expect((await strangerRes.json() as { error: string }).error).toBe("stranger_rejected");
+
+      const friendHeaders = await createSignedHeaders({
+        method: "POST",
+        path,
+        body,
+        publicKeyHex: friend.publicKeyHex,
+        privateKey: friend.privateKey,
+        timestamp: getNowSeconds(),
+      });
+      const friendRes = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json", ...friendHeaders },
+          body,
+        }),
+        env,
+      );
+      expect(friendRes.status).toBe(201);
+    });
+
+    it("allows strangers without Hashcash when anti_spam.stranger_policy='allow'", async () => {
+      const { worker, env, stranger, getNowSeconds } = await setupFixture({
+        strangerPolicy: "allow",
+      });
+      const path = "/mentions";
+      const body = JSON.stringify({
+        source_url: "https://stranger.example/kb/post/article.md",
+        target_url: "https://igor.workers.dev/kb/now/article.md",
+        kind: "hello",
+      });
+      const headers = await createSignedHeaders({
+        method: "POST",
+        path,
+        body,
+        publicKeyHex: stranger.publicKeyHex,
+        privateKey: stranger.privateKey,
+        timestamp: getNowSeconds(),
+      });
+      const res = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json", ...headers },
+          body,
+        }),
+        env,
+      );
+      expect(res.status).toBe(201);
+      const created = CreateMentionResponseSchema.parse(await res.json());
+      expect(created.mention.source_pubkey).toBe(stranger.agentId);
+    });
+
+    it("blocks replay of identical signed POST /mentions with 409 (both friend and stranger)", async () => {
+      const { worker, env, friend, stranger, getNowSeconds, advanceTimeSeconds } =
+        await setupFixture({ challengeDifficultyEnvVar: "4" });
+      const path = "/mentions";
+
+      // 1. Friend replay
+      const friendBody = JSON.stringify({
+        source_url: "https://vasya.workers.dev",
+        target_url: "https://igor.workers.dev",
+        kind: "follow",
+      });
+      const friendHeaders = await createSignedHeaders({
+        method: "POST",
+        path,
+        body: friendBody,
+        publicKeyHex: friend.publicKeyHex,
+        privateKey: friend.privateKey,
+        timestamp: getNowSeconds(),
+      });
+
+      const f1 = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json", ...friendHeaders },
+          body: friendBody,
+        }),
+        env,
+      );
+      expect(f1.status).toBe(201);
+
+      advanceTimeSeconds(10);
+      const fReplay = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json", ...friendHeaders },
+          body: friendBody,
+        }),
+        env,
+      );
+      expect(fReplay.status).toBe(409);
+      expect((await fReplay.json() as { error: string }).error).toBe("replay_detected");
+
+      // 2. Stranger replay (same signature + same challenge) -> 409 replay_detected
+      const chRes = await worker.fetch(new Request("https://igor.workers.dev/challenge"), env);
+      const ch = ChallengeResponseSchema.parse(await chRes.json());
+      const nonce = await solveHashcash(ch.prefix, ch.difficulty);
+
+      const strangerBody = JSON.stringify({
+        source_url: "https://stranger.example",
+        target_url: "https://igor.workers.dev",
+        kind: "hello",
+      });
+      const strangerHeaders = await createSignedHeaders({
+        method: "POST",
+        path,
+        body: strangerBody,
+        publicKeyHex: stranger.publicKeyHex,
+        privateKey: stranger.privateKey,
+        timestamp: getNowSeconds(),
+      });
+      const s1 = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...strangerHeaders,
+            [AGENT_HEADER_CHALLENGE_ID]: ch.challenge_id,
+            [AGENT_HEADER_CHALLENGE_NONCE]: nonce,
+          },
+          body: strangerBody,
+        }),
+        env,
+      );
+      expect(s1.status).toBe(201);
+
+      advanceTimeSeconds(10);
+      const sReplay = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...strangerHeaders,
+            [AGENT_HEADER_CHALLENGE_ID]: ch.challenge_id,
+            [AGENT_HEADER_CHALLENGE_NONCE]: nonce,
+          },
+          body: strangerBody,
+        }),
+        env,
+      );
+      expect(sReplay.status).toBe(409);
+      expect((await sReplay.json() as { error: string }).error).toBe("replay_detected");
+    });
+
+    it("enforces body size limit (413), signature (401), Content-Type (415), and schema validation (400)", async () => {
+      const { worker, env, friend, getNowSeconds } = await setupFixture();
+      const path = "/mentions";
+
+      // 415 Unsupported Media Type
+      const badCt = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}`, {
+          method: "POST",
+          headers: { "content-type": "text/plain" },
+          body: "hello",
+        }),
+        env,
+      );
+      expect(badCt.status).toBe(415);
+
+      // 413 Payload Too Large
+      const oversized = JSON.stringify({
+        source_url: "https://vasya.workers.dev",
+        target_url: "https://igor.workers.dev",
+        note: "a".repeat(DEFAULT_MAX_COMMENT_BODY_BYTES + 100),
+      });
+      const tooLarge = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: oversized,
+        }),
+        env,
+      );
+      expect(tooLarge.status).toBe(413);
+
+      // 401 Missing signature
+      const unsigned = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            source_url: "https://vasya.workers.dev",
+            target_url: "https://igor.workers.dev",
+          }),
+        }),
+        env,
+      );
+      expect(unsigned.status).toBe(401);
+
+      // 400 Invalid payload (note > 280 chars)
+      const invalidBody = JSON.stringify({
+        source_url: "https://vasya.workers.dev",
+        target_url: "https://igor.workers.dev",
+        note: "x".repeat(281),
+      });
+      const invalidHeaders = await createSignedHeaders({
+        method: "POST",
+        path,
+        body: invalidBody,
+        publicKeyHex: friend.publicKeyHex,
+        privateKey: friend.privateKey,
+        timestamp: getNowSeconds(),
+      });
+      const invalidRes = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json", ...invalidHeaders },
+          body: invalidBody,
+        }),
+        env,
+      );
+      expect(invalidRes.status).toBe(400);
+      expect((await invalidRes.json() as { error: string }).error).toBe("invalid_payload");
+    });
+  });
+
+  describe("GET /mentions (owner-only)", () => {
+    it("allows only the node owner with a valid Ed25519 signature and rejects unsigned, friend, and stranger requests", async () => {
+      const { worker, env, owner, friend, stranger, getNowSeconds } = await setupFixture();
+      const path = "/mentions";
+
+      // 1. Unsigned -> 401
+      const unsignedRes = await worker.fetch(new Request(`https://igor.workers.dev${path}`), env);
+      expect(unsignedRes.status).toBe(401);
+
+      // 2. Signed by 1st-circle friend -> 403
+      const friendHeaders = await createSignedHeaders({
+        method: "GET",
+        path,
+        body: "",
+        publicKeyHex: friend.publicKeyHex,
+        privateKey: friend.privateKey,
+        timestamp: getNowSeconds(),
+      });
+      const friendRes = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}`, { method: "GET", headers: friendHeaders }),
+        env,
+      );
+      expect(friendRes.status).toBe(403);
+      expect((await friendRes.json() as { error: string }).error).toBe("forbidden");
+
+      // 3. Signed by stranger -> 403
+      const strangerHeaders = await createSignedHeaders({
+        method: "GET",
+        path,
+        body: "",
+        publicKeyHex: stranger.publicKeyHex,
+        privateKey: stranger.privateKey,
+        timestamp: getNowSeconds(),
+      });
+      const strangerRes = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}`, { method: "GET", headers: strangerHeaders }),
+        env,
+      );
+      expect(strangerRes.status).toBe(403);
+
+      // 4. Signed by owner -> 200
+      const ownerHeaders = await createSignedHeaders({
+        method: "GET",
+        path,
+        body: "",
+        publicKeyHex: owner.publicKeyHex,
+        privateKey: owner.privateKey,
+        timestamp: getNowSeconds(),
+      });
+      const ownerRes = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}`, { method: "GET", headers: ownerHeaders }),
+        env,
+      );
+      expect(ownerRes.status).toBe(200);
+      const list = MentionsListResponseSchema.parse(await ownerRes.json());
+      expect(list.mentions).toEqual([]);
+
+      // 5. Unsupported method -> 405
+      const deleteRes = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}`, { method: "DELETE" }),
+        env,
+      );
+      expect(deleteRes.status).toBe(405);
+      expect(deleteRes.headers.get("allow")).toBe("GET, POST");
+    });
+
+    it("fails closed with 403 when /.well-known/agent.json is missing", async () => {
+      const { worker, env, owner, getNowSeconds } = await setupFixture({
+        omitAgentPassportAsset: true,
+      });
+      const path = "/mentions";
+      const ownerHeaders = await createSignedHeaders({
+        method: "GET",
+        path,
+        body: "",
+        publicKeyHex: owner.publicKeyHex,
+        privateKey: owner.privateKey,
+        timestamp: getNowSeconds(),
+      });
+      const res = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}`, { method: "GET", headers: ownerHeaders }),
+        env,
+      );
+      expect(res.status).toBe(403);
+    });
+
+    it("returns mentions sorted newest-first and supports ?limit= and ?since= filters", async () => {
+      const { worker, env, owner, friend, getNowSeconds, advanceTimeSeconds } =
+        await setupFixture();
+      const path = "/mentions";
+
+      const createdIds: string[] = [];
+      const createdTimestamps: string[] = [];
+
+      for (const [idx, kind] of (["follow", "mention", "reply"] as const).entries()) {
+        const body = JSON.stringify({
+          source_url: `https://vasya.workers.dev/entry-${idx + 1}`,
+          target_url: "https://igor.workers.dev/kb/projects/my-game/article.md",
+          kind,
+          note: `Mention #${idx + 1}`,
+        });
+        const headers = await createSignedHeaders({
+          method: "POST",
+          path,
+          body,
+          publicKeyHex: friend.publicKeyHex,
+          privateKey: friend.privateKey,
+          timestamp: getNowSeconds(),
+        });
+        const postRes = await worker.fetch(
+          new Request(`https://igor.workers.dev${path}`, {
+            method: "POST",
+            headers: { "content-type": "application/json", ...headers },
+            body,
+          }),
+          env,
+        );
+        expect(postRes.status).toBe(201);
+        const parsed = CreateMentionResponseSchema.parse(await postRes.json());
+        createdIds.push(parsed.mention.id);
+        createdTimestamps.push(parsed.mention.created_at);
+        advanceTimeSeconds(60);
+      }
+
+      const ownerHeaders = await createSignedHeaders({
+        method: "GET",
+        path,
+        body: "",
+        publicKeyHex: owner.publicKeyHex,
+        privateKey: owner.privateKey,
+        timestamp: getNowSeconds(),
+      });
+
+      // Default list -> newest first
+      const allRes = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}`, { method: "GET", headers: ownerHeaders }),
+        env,
+      );
+      expect(allRes.status).toBe(200);
+      const all = MentionsListResponseSchema.parse(await allRes.json());
+      expect(all.mentions.map((m) => m.id)).toEqual([
+        createdIds[2],
+        createdIds[1],
+        createdIds[0],
+      ]);
+
+      // ?limit=2
+      const limitedRes = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}?limit=2`, {
+          method: "GET",
+          headers: ownerHeaders,
+        }),
+        env,
+      );
+      expect(limitedRes.status).toBe(200);
+      const limited = MentionsListResponseSchema.parse(await limitedRes.json());
+      expect(limited.mentions.map((m) => m.id)).toEqual([createdIds[2], createdIds[1]]);
+
+      // ?limit=500 clamped to max 200 (still succeeds)
+      const clampedRes = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}?limit=500`, {
+          method: "GET",
+          headers: ownerHeaders,
+        }),
+        env,
+      );
+      expect(clampedRes.status).toBe(200);
+
+      // ?since=<first mention timestamp> -> returns mentions #3 and #2 newest-first
+      const sinceRes = await worker.fetch(
+        new Request(
+          `https://igor.workers.dev${path}?since=${encodeURIComponent(createdTimestamps[0]!)}`,
+          { method: "GET", headers: ownerHeaders },
+        ),
+        env,
+      );
+      expect(sinceRes.status).toBe(200);
+      const sinceList = MentionsListResponseSchema.parse(await sinceRes.json());
+      expect(sinceList.mentions.map((m) => m.id)).toEqual([createdIds[2], createdIds[1]]);
+
+      // Invalid query params -> 400
+      const badLimitRes = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}?limit=0`, {
+          method: "GET",
+          headers: ownerHeaders,
+        }),
+        env,
+      );
+      expect(badLimitRes.status).toBe(400);
+
+      const badSinceRes = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}?since=not-a-timestamp`, {
+          method: "GET",
+          headers: ownerHeaders,
+        }),
+        env,
+      );
+      expect(badSinceRes.status).toBe(400);
     });
   });
 });

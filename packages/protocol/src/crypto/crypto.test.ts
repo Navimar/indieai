@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  AGENT_HEADER_CHALLENGE_ID,
+  AGENT_HEADER_CHALLENGE_NONCE,
   AGENT_HEADER_PUBKEY,
   AGENT_HEADER_SIGNATURE,
   AGENT_HEADER_TIMESTAMP,
   DEFAULT_TIMESTAMP_TOLERANCE_SECONDS,
   buildCanonicalString,
   bytesToHex,
+  countLeadingZeroBits,
   createSignedHeaders,
   formatAgentId,
   generateSerializedEd25519KeyPair,
@@ -18,7 +21,9 @@ import {
   parseAgentId,
   sha256Hex,
   signCanonicalString,
+  solveHashcash,
   verifyCanonicalString,
+  verifyHashcash,
   verifySignedRequest,
 } from "./index.js";
 
@@ -342,5 +347,54 @@ describe("Canonical string & X-Agent-* request signing/verification", () => {
     if (!badSig.valid) {
       expect(badSig.reason).toBe("invalid_signature");
     }
+  });
+});
+
+describe("Hashcash proof-of-work (hashcash-sha256-v1)", () => {
+  it("exports challenge header constants alongside AGENT_HEADER_*", () => {
+    expect(AGENT_HEADER_CHALLENGE_ID).toBe("X-Agent-Challenge-Id");
+    expect(AGENT_HEADER_CHALLENGE_NONCE).toBe("X-Agent-Challenge-Nonce");
+  });
+
+  it("counts leading zero bits accurately across byte boundaries", () => {
+    expect(countLeadingZeroBits(new Uint8Array([0x80, 0x00]))).toBe(0);
+    expect(countLeadingZeroBits(new Uint8Array([0x40, 0xff]))).toBe(1);
+    expect(countLeadingZeroBits(new Uint8Array([0x0f, 0xff]))).toBe(4);
+    expect(countLeadingZeroBits(new Uint8Array([0x01, 0xff]))).toBe(7);
+    expect(countLeadingZeroBits(new Uint8Array([0x00, 0x80]))).toBe(8);
+    expect(countLeadingZeroBits(new Uint8Array([0x00, 0x00, 0x3f]))).toBe(18);
+    expect(countLeadingZeroBits(new Uint8Array([0x00, 0x00, 0x00]))).toBe(24);
+  });
+
+  it("solves and verifies hashcash challenges deterministically", async () => {
+    const prefix = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+
+    for (const difficulty of [0, 1, 8, 12]) {
+      const nonce = await solveHashcash(prefix, difficulty);
+      expect(await verifyHashcash(prefix, nonce, difficulty)).toBe(true);
+      if (difficulty >= 8) {
+        const digestHex = await sha256Hex(`${prefix}:${nonce}`);
+        expect(digestHex.startsWith("00")).toBe(true);
+      }
+    }
+
+    // Wrong prefix or mutated nonce fails at meaningful difficulty
+    const nonce12 = await solveHashcash(prefix, 12);
+    expect(await verifyHashcash("different-prefix", nonce12, 12)).toBe(false);
+    expect(await verifyHashcash(prefix, `${nonce12}-tampered`, 12)).toBe(false);
+  });
+
+  it("rejects invalid inputs and enforces maxIterations", async () => {
+    expect(await verifyHashcash("", "0", 4)).toBe(false);
+    expect(await verifyHashcash("prefix", "", 4)).toBe(false);
+    expect(await verifyHashcash("prefix", "0", -1)).toBe(false);
+    expect(await verifyHashcash("prefix", "0", 257)).toBe(false);
+    expect(await verifyHashcash("prefix", "0", 4.5)).toBe(false);
+
+    await expect(solveHashcash("", 4)).rejects.toThrow(/prefix/i);
+    await expect(solveHashcash("prefix", -1)).rejects.toThrow(/difficulty/i);
+    await expect(solveHashcash("prefix", 257)).rejects.toThrow(/difficulty/i);
+    await expect(solveHashcash("prefix", 8, 0)).rejects.toThrow(/maxIterations/i);
+    await expect(solveHashcash("prefix", 24, 5)).rejects.toThrow(/within 5 iterations/i);
   });
 });

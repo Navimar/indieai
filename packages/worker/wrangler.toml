@@ -22,3 +22,4 @@ migrations_dir = "migrations"
 
 [vars]
 MAX_COMMENT_BODY_BYTES = "8192"
+CHALLENGE_DIFFICULTY = "18"

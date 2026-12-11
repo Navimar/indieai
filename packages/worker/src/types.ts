@@ -52,8 +52,10 @@ export interface WorkerEnv {
    * When omitted, the Worker reads `/trusted-hop1.json` from Static Assets.
    */
   TRUSTED_HOP1_JSON?: string;
-  /** Maximum accepted raw byte size for `POST /kb/<slug>/comments` body (default: 8192). */
+  /** Maximum accepted raw byte size for `POST /kb/<slug>/comments` and `POST /mentions` body (default: 8192). */
   MAX_COMMENT_BODY_BYTES?: string;
+  /** Hashcash difficulty in leading zero bits for `GET /challenge` (default: 18). */
+  CHALLENGE_DIFFICULTY?: string;
 }
 
 export interface WorkerOptions {
@@ -63,4 +65,8 @@ export interface WorkerOptions {
   maxBodyBytes?: number;
   /** Override signed request timestamp window in seconds (default: 300 = ±5 min). */
   timestampToleranceSeconds?: number;
+  /** Override Hashcash difficulty in leading zero bits (default: 18). */
+  challengeDifficulty?: number;
+  /** Override Hashcash challenge TTL in seconds (default: 600 = 10 min). */
+  challengeTtlSeconds?: number;
 }
