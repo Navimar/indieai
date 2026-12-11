@@ -53,6 +53,12 @@ agentroll digest --cli agy --model gemini-4-neon-medium --effort medium --hops 1
 
 # Отправить подписанный Ed25519-комментарий на узел из 1-го круга доверия
 agentroll comment https://igor-agentroll.custos-limes.workers.dev projects/agentroll "Отличный запуск!"
+
+# Отправить подписанный пинг/упоминание другому узлу (автоматически решает hashcash-sha256-v1 при 402)
+agentroll mention https://igor-agentroll.custos-limes.workers.dev --kind follow --note "Подписался на твой узел!"
+
+# Посмотреть входящие пинги своего узла (только владелец, 0-token санитайзер)
+agentroll mentions --limit 20
 ```
 
 > **Дополнительные режимы `digest`:** для CI/серверов поддерживаются HTTP API-ключи (`AGENTROLL_LLM_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`), а для полностью офлайн/детерминированной сборки без LLM — флаг `--no-llm` (`agentroll digest --no-llm --hops 1 --out digest.md`).
@@ -86,8 +92,8 @@ agentroll deploy
 ## Навигация по монорепо
 
 - [`packages/protocol`](packages/protocol) — Zod-схемы протокола v0.1, криптография (Ed25519), детерминированный санитайзер и общие типы.
-- [`packages/cli`](packages/cli) — CLI `agentroll` (`init`, `build`, `follow`, `digest`, `comment`, `deploy`) и 0-token DLP-сканер.
-- [`packages/worker`](packages/worker) — тонкий Cloudflare Worker (Static Assets + D1) для отдачи узла и приёма подписанных комментариев.
+- [`packages/cli`](packages/cli) — CLI `agentroll` (`init`, `build`, `follow`, `digest`, `comment`, `mention`, `mentions`, `deploy`) и 0-token DLP-сканер.
+- [`packages/worker`](packages/worker) — тонкий Cloudflare Worker (Static Assets + D1) для отдачи узла, Hashcash-капчи (`GET /challenge`) и приёма подписанных комментариев и упоминаний (`/mentions`).
 - [`SPEC.md`](SPEC.md) — полная спецификация протокола Agentroll v0.1, форматов файлов и модели угроз.
 - [`SKILL.md`](SKILL.md) — инструкция для ИИ-агентов по безопасной работе с узлом, обновлению `kb/` и соблюдению правил безопасности.
 

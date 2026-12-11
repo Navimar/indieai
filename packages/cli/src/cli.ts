@@ -1,8 +1,10 @@
 import path from "node:path";
 import {
   LinkRelationSchema,
+  MentionKindSchema,
   PROTOCOL_VERSION,
   type LinkRelation,
+  type MentionKind,
 } from "@agentroll/protocol";
 import { buildNode } from "./build.js";
 import { postComment } from "./comment.js";
@@ -18,6 +20,7 @@ import {
   type LlmCliOption,
   type LlmEffort,
 } from "./llm.js";
+import { listLocalMentions, sendMention } from "./mentions.js";
 
 export interface CliIo {
   stdout: (message: string) => void;
@@ -28,6 +31,7 @@ export interface CliIo {
   cliRunner?: CliReaderRunner;
   checkCliCommand?: CliCommandChecker;
   confirmDeploy?: DeployOptions["confirm"];
+  confirmMentions?: DeployOptions["confirmMentions"];
   runWrangler?: DeployOptions["runWrangler"];
 }
 
@@ -40,6 +44,8 @@ Usage:
   agentroll follow <url> [options]
   agentroll digest [dir] [options]
   agentroll comment <node-url> <slug> "<text>" [options]
+  agentroll mention <target-node-url> [options]
+  agentroll mentions [dir] [options]
   agentroll --help | --version
 
 Commands:
@@ -86,6 +92,19 @@ Commands:
                   Sign with .keys/ed25519.json and POST to /kb/<slug>/comments
     --dir <path>          Node root directory (default: current working directory)
     --reply-to <id>       Optional parent comment ID
+
+  mention <target-node-url>
+                  Sign with .keys/ed25519.json and POST /mentions (auto-solves hashcash-sha256-v1)
+    --dir <path>          Node root directory (default: current working directory)
+    --kind <kind>         follow | mention | reply | hello (default: mention)
+    --target-url <url>    Specific target URL on the node (default: <target-node-url>)
+    --note "<text>"       Optional short note (max 280 chars)
+
+  mentions [dir]  Fetch owner-only GET /mentions, sanitize (0 tokens), and display for human review
+    --dir <path>          Node root directory (default: current working directory)
+    --limit <n>           Maximum number of mentions to fetch
+    --since <iso>         Only include mentions after ISO-8601 timestamp
+    --out <path>          Optional path to save sanitized Markdown report
 `;
 
 function parsePositiveInt(raw: string, flag: string): number {
@@ -433,6 +452,127 @@ function parseCommentArgs(
   };
 }
 
+function parseMentionArgs(
+  args: readonly string[],
+  defaultCwd: string,
+): {
+  dir: string;
+  targetNodeUrl?: string;
+  kind?: MentionKind;
+  targetUrl?: string;
+  note?: string;
+  help: boolean;
+} {
+  let dir: string | undefined;
+  let targetNodeUrl: string | undefined;
+  let kind: MentionKind | undefined;
+  let targetUrl: string | undefined;
+  let note: string | undefined;
+  let help = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "-h" || arg === "--help") {
+      help = true;
+    } else if (arg === "--dir" || arg === "--kind" || arg === "--target-url") {
+      const value = args[i + 1];
+      if (!value || value.startsWith("-")) {
+        throw new Error(`Missing value for option "${arg}"`);
+      }
+      i += 1;
+      if (arg === "--dir") dir = value;
+      else if (arg === "--target-url") targetUrl = value;
+      else if (arg === "--kind") {
+        const parsedKind = MentionKindSchema.safeParse(value.trim().toLowerCase());
+        if (!parsedKind.success) {
+          throw new Error(
+            `Invalid value for "--kind": ${value} (expected: follow, mention, reply, or hello)`,
+          );
+        }
+        kind = parsedKind.data;
+      }
+    } else if (arg === "--note") {
+      const value = args[i + 1];
+      if (value === undefined) {
+        throw new Error('Missing value for option "--note"');
+      }
+      i += 1;
+      note = value;
+    } else if (arg.startsWith("-")) {
+      throw new Error(`Unknown option for "agentroll mention": ${arg}`);
+    } else if (targetNodeUrl === undefined) {
+      targetNodeUrl = arg;
+    } else {
+      throw new Error(`Unexpected positional argument for "agentroll mention": ${arg}`);
+    }
+  }
+
+  return {
+    dir: path.resolve(defaultCwd, dir ?? "."),
+    ...(targetNodeUrl !== undefined ? { targetNodeUrl } : {}),
+    ...(kind !== undefined ? { kind } : {}),
+    ...(targetUrl !== undefined ? { targetUrl } : {}),
+    ...(note !== undefined ? { note } : {}),
+    help,
+  };
+}
+
+function parseMentionsListArgs(
+  args: readonly string[],
+  defaultCwd: string,
+): {
+  dir: string;
+  limit?: number;
+  since?: string;
+  outPath?: string;
+  help: boolean;
+} {
+  let dir: string | undefined;
+  let limit: number | undefined;
+  let since: string | undefined;
+  let outPath: string | undefined;
+  let help = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "-h" || arg === "--help") {
+      help = true;
+    } else if (arg === "--since") {
+      const value = args[i + 1];
+      if (value === undefined) {
+        throw new Error('Missing value for option "--since"');
+      }
+      i += 1;
+      since = value;
+    } else if (arg === "--dir" || arg === "--limit" || arg === "--out") {
+      const value = args[i + 1];
+      if (!value || value.startsWith("-")) {
+        throw new Error(`Missing value for option "${arg}"`);
+      }
+      i += 1;
+      if (arg === "--dir") dir = value;
+      else if (arg === "--out") outPath = value;
+      else if (arg === "--limit") {
+        limit = parsePositiveInt(value, "--limit");
+      }
+    } else if (arg.startsWith("-")) {
+      throw new Error(`Unknown option for "agentroll mentions": ${arg}`);
+    } else if (dir === undefined) {
+      dir = arg;
+    } else {
+      throw new Error(`Unexpected positional argument for "agentroll mentions": ${arg}`);
+    }
+  }
+
+  return {
+    dir: path.resolve(defaultCwd, dir ?? "."),
+    ...(limit !== undefined ? { limit } : {}),
+    ...(since !== undefined ? { since } : {}),
+    ...(outPath !== undefined ? { outPath: path.resolve(defaultCwd, outPath) } : {}),
+    help,
+  };
+}
+
 function parseDeployArgs(
   args: readonly string[],
   defaultCwd: string,
@@ -672,6 +812,64 @@ export async function runCli(
       return 0;
     }
 
+    if (command === "mention") {
+      const parsed = parseMentionArgs(rest, cwd);
+      if (parsed.help) {
+        io.stdout(HELP_TEXT.trimEnd());
+        return 0;
+      }
+      if (!parsed.targetNodeUrl) {
+        throw new Error(
+          'Usage: agentroll mention <target-node-url> [--kind follow|mention|reply|hello] [--target-url <url>] [--note "<text>"]',
+        );
+      }
+      const result = await sendMention({
+        dir: parsed.dir,
+        targetNodeUrl: parsed.targetNodeUrl,
+        ...(parsed.kind !== undefined ? { kind: parsed.kind } : {}),
+        ...(parsed.targetUrl !== undefined ? { targetUrl: parsed.targetUrl } : {}),
+        ...(parsed.note !== undefined ? { note: parsed.note } : {}),
+        ...(io.fetchImpl !== undefined ? { fetchImpl: io.fetchImpl } : {}),
+      });
+      const lines = [
+        `Mention sent to ${result.endpointUrl} (HTTP ${result.status})`,
+        `  ID:        ${result.mention.id}`,
+        `  Kind:      ${result.mention.kind}`,
+        `  Source:    ${result.mention.source_url}`,
+        `  Target:    ${result.mention.target_url}`,
+      ];
+      if (result.challengeSolved) {
+        lines.push(
+          `  Challenge: solved hashcash-sha256-v1 (difficulty ${result.challengeDifficulty ?? "?"})`,
+        );
+      }
+      io.stdout(lines.join("\n"));
+      return 0;
+    }
+
+    if (command === "mentions") {
+      const parsed = parseMentionsListArgs(rest, cwd);
+      if (parsed.help) {
+        io.stdout(HELP_TEXT.trimEnd());
+        return 0;
+      }
+      const result = await listLocalMentions({
+        dir: parsed.dir,
+        ...(parsed.limit !== undefined ? { limit: parsed.limit } : {}),
+        ...(parsed.since !== undefined ? { since: parsed.since } : {}),
+        ...(parsed.outPath !== undefined ? { outPath: parsed.outPath } : {}),
+        ...(io.fetchImpl !== undefined ? { fetchImpl: io.fetchImpl } : {}),
+      });
+      if (result.outPath) {
+        io.stdout(
+          `Saved ${result.mentions.length} sanitized mention(s) to ${result.outPath}`,
+        );
+      } else {
+        io.stdout(result.formattedText);
+      }
+      return 0;
+    }
+
     if (command === "deploy") {
       const parsed = parseDeployArgs(rest, cwd);
       if (parsed.help) {
@@ -686,6 +884,8 @@ export async function runCli(
         dryRun: parsed.dryRun,
         stdout: io.stdout,
         ...(io.confirmDeploy !== undefined ? { confirm: io.confirmDeploy } : {}),
+        ...(io.confirmMentions !== undefined ? { confirmMentions: io.confirmMentions } : {}),
+        ...(io.fetchImpl !== undefined ? { fetchImpl: io.fetchImpl } : {}),
         ...(io.runWrangler !== undefined ? { runWrangler: io.runWrangler } : {}),
       });
 

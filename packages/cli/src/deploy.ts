@@ -12,6 +12,14 @@ import { z } from "zod";
 import { buildNode, type BuildNodeResult } from "./build.js";
 import { LOCAL_STATE_DIR_NAME } from "./digest.js";
 import { DlpViolationError, scanNodeForDlp } from "./dlp.js";
+import {
+  getPendingDeployMentionTargets,
+  getSentMentionsPath,
+  loadSentMentionsState,
+  saveSentMentionsState,
+  sendMention,
+  type PendingMentionTarget,
+} from "./mentions.js";
 
 export const DEPLOY_STATE_FILE_NAME = "deploy-state.json";
 
@@ -62,10 +70,19 @@ export interface DeployOptions {
   now?: Date;
   /** Optional confirmation hook (defaults to interactive stdin prompt; non-TTY aborts safely). */
   confirm?: (summary: DeploySummary, formattedSummary: string) => Promise<boolean>;
+  /** Optional confirmation hook for sending follow mentions after deploy (defaults to interactive [y/N]; non-TTY returns false). */
+  confirmMentions?: (targets: PendingMentionTarget[]) => Promise<boolean>;
+  /** Optional fetch implementation used for opt-in post-deploy follow mentions. */
+  fetchImpl?: typeof fetch;
   /** Optional wrangler runner hook (defaults to spawning `npx wrangler deploy`). */
   runWrangler?: (input: WranglerRunInput) => Promise<void>;
   /** Optional stdout writer for printing the pre-deploy summary. */
   stdout?: (message: string) => void;
+}
+
+export interface DeployMentionFailure {
+  url: string;
+  error: string;
 }
 
 export interface DeployResult {
@@ -76,6 +93,10 @@ export interface DeployResult {
   dryRun: boolean;
   statePath: string;
   buildResult?: BuildNodeResult;
+  pendingMentionTargets?: PendingMentionTarget[];
+  mentionsSent?: string[];
+  mentionsFailed?: DeployMentionFailure[];
+  mentionsSkipped?: boolean;
 }
 
 function cmpLex(a: string, b: string): number {
@@ -358,6 +379,25 @@ async function promptInteractiveConfirm(): Promise<boolean> {
   }
 }
 
+async function promptInteractiveMentionsConfirm(count: number): Promise<boolean> {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    return false;
+  }
+  const rl = createInterface({
+    input: process.stdin,
+    output: process.stdout,
+  });
+  try {
+    const answer = await rl.question(
+      `Send signed "follow" mention ping to these ${count} node(s)? [y/N] `,
+    );
+    const normalized = answer.trim().toLowerCase();
+    return normalized === "y" || normalized === "yes";
+  } finally {
+    rl.close();
+  }
+}
+
 async function defaultRunWrangler(input: WranglerRunInput): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     const child = spawn("npx", ["wrangler", ...input.args], {
@@ -508,6 +548,60 @@ export async function deployNode(options: DeployOptions): Promise<DeployResult> 
     changeIds: nextChanges.map((c) => c.id),
   });
 
+  const pendingMentionTargets = await getPendingDeployMentionTargets(dir);
+  const mentionsSent: string[] = [];
+  const mentionsFailed: DeployMentionFailure[] = [];
+  let mentionsSkipped = false;
+
+  if (pendingMentionTargets.length > 0) {
+    const targetLines = [
+      `New agent-node link(s) in links.json without a sent "follow" ping (${pendingMentionTargets.length}):`,
+      ...pendingMentionTargets.map((t) => `  - ${t.normalizedUrl} (${t.relation})`),
+    ];
+    options.stdout?.(targetLines.join("\n"));
+
+    const confirmMentionsFn =
+      options.confirmMentions ??
+      ((targets) => promptInteractiveMentionsConfirm(targets.length));
+    const approvedMentions = await confirmMentionsFn(pendingMentionTargets);
+
+    if (approvedMentions) {
+      const sentMentionsPath = getSentMentionsPath(dir);
+      const sentState = await loadSentMentionsState(sentMentionsPath);
+
+      for (const target of pendingMentionTargets) {
+        try {
+          const mentionResult = await sendMention({
+            dir,
+            targetNodeUrl: target.normalizedUrl,
+            kind: "follow",
+            ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+          });
+          mentionsSent.push(target.normalizedUrl);
+          sentState.sent[target.normalizedUrl] = {
+            sentAt: now.toISOString(),
+            kind: "follow",
+            mentionId: mentionResult.mention.id,
+          };
+          await saveSentMentionsState(sentMentionsPath, sentState);
+          options.stdout?.(
+            `  [ok] Sent follow mention to ${target.normalizedUrl} (${mentionResult.mention.id}${
+              mentionResult.challengeSolved ? ", hashcash solved" : ""
+            })`,
+          );
+        } catch (err) {
+          const errorMessage = err instanceof Error ? err.message : String(err);
+          mentionsFailed.push({ url: target.normalizedUrl, error: errorMessage });
+          options.stdout?.(
+            `  [warn] Failed to send follow mention to ${target.normalizedUrl}: ${errorMessage}`,
+          );
+        }
+      }
+    } else {
+      mentionsSkipped = true;
+    }
+  }
+
   return {
     summary,
     formattedSummary,
@@ -516,5 +610,9 @@ export async function deployNode(options: DeployOptions): Promise<DeployResult> 
     dryRun: false,
     statePath,
     ...(buildResult !== undefined ? { buildResult } : {}),
+    ...(pendingMentionTargets.length > 0 ? { pendingMentionTargets } : {}),
+    ...(mentionsSent.length > 0 ? { mentionsSent } : {}),
+    ...(mentionsFailed.length > 0 ? { mentionsFailed } : {}),
+    ...(mentionsSkipped ? { mentionsSkipped: true } : {}),
   };
 }
