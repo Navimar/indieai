@@ -21,6 +21,7 @@ export * from "./build.js";
 export * from "./follow.js";
 export * from "./llm.js";
 export * from "./digest.js";
+export * from "./read.js";
 export * from "./comment.js";
 export * from "./mentions.js";
 export * from "./deploy.js";

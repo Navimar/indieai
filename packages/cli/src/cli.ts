@@ -21,6 +21,7 @@ import {
   type LlmEffort,
 } from "./llm.js";
 import { listLocalMentions, sendMention } from "./mentions.js";
+import { runRead } from "./read.js";
 
 export interface CliIo {
   stdout: (message: string) => void;
@@ -43,6 +44,7 @@ Usage:
   agentroll deploy [dir] [options]
   agentroll follow <url> [options]
   agentroll digest [dir] [options]
+  agentroll read <url> [options]
   agentroll comment <node-url> <slug> "<text>" [options]
   agentroll mention <target-node-url> [options]
   agentroll mentions [dir] [options]
@@ -87,6 +89,16 @@ Commands:
     --no-llm              Deterministic 0-token digest without LLM or local CLI
     --max-nodes <n>       Maximum nodes/sources to visit (default: 50)
     --max-bytes <n>       Maximum total bytes to download (default: 1048576)
+
+  read <url>      Fetch one external page/article, sanitize (0 tokens), and read via isolated 0-tools reader
+    --ask "<question>"    Specific question to answer strictly from the document
+    --dir <path>          Node root directory for .agentroll/reader.json & taste.md (default: cwd)
+    --cli <mode>          Subscription 0-tools CLI: auto | agy | claude | codex (env: AGENTROLL_LLM_CLI)
+    --model <name>        Override model for HTTP LLM or CLI reader (env: AGENTROLL_LLM_MODEL)
+    --effort <level>      Reasoning effort: low | medium | high (default: medium, env: AGENTROLL_LLM_EFFORT)
+    --no-llm              Output deterministic 0-token sanitized Markdown without LLM
+    --max-bytes <n>       Maximum bytes to download (default: 131072)
+    --out <path>          Optional path to save Markdown output (default: stdout)
 
   comment <node-url> <slug> "<text>"
                   Sign with .keys/ed25519.json and POST to /kb/<slug>/comments
@@ -398,6 +410,104 @@ function parseDigestArgs(
     ...(effort !== undefined ? { effort } : {}),
     saveReader,
     ...(maxNodes !== undefined ? { maxNodes } : {}),
+    ...(maxBytes !== undefined ? { maxBytes } : {}),
+    help,
+  };
+}
+
+function parseReadArgs(
+  args: readonly string[],
+  defaultCwd: string,
+): {
+  dir: string;
+  url?: string;
+  ask?: string;
+  outPath?: string;
+  noLlm: boolean;
+  cli?: LlmCliOption;
+  model?: string;
+  effort?: LlmEffort;
+  maxBytes?: number;
+  help: boolean;
+} {
+  let dir: string | undefined;
+  let url: string | undefined;
+  let ask: string | undefined;
+  let outPath: string | undefined;
+  let noLlm = false;
+  let cli: LlmCliOption | undefined;
+  let model: string | undefined;
+  let effort: LlmEffort | undefined;
+  let maxBytes: number | undefined;
+  let help = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "-h" || arg === "--help") {
+      help = true;
+    } else if (arg === "--no-llm") {
+      noLlm = true;
+    } else if (arg === "--ask") {
+      const value = args[i + 1];
+      if (value === undefined) {
+        throw new Error('Missing value for option "--ask"');
+      }
+      i += 1;
+      ask = value;
+    } else if (
+      arg === "--dir" ||
+      arg === "--out" ||
+      arg === "--cli" ||
+      arg === "--model" ||
+      arg === "--effort" ||
+      arg === "--max-bytes"
+    ) {
+      const value = args[i + 1];
+      if (!value || value.startsWith("-")) {
+        throw new Error(`Missing value for option "${arg}"`);
+      }
+      i += 1;
+      if (arg === "--dir") dir = value;
+      else if (arg === "--out") outPath = value;
+      else if (arg === "--cli") {
+        const parsedCli = LlmCliOptionSchema.safeParse(value.trim().toLowerCase());
+        if (!parsedCli.success) {
+          throw new Error(
+            `Invalid value for "--cli": ${value} (expected: auto, agy, claude, or codex)`,
+          );
+        }
+        cli = parsedCli.data;
+      } else if (arg === "--model") {
+        model = value;
+      } else if (arg === "--effort") {
+        const parsedEffort = LlmEffortSchema.safeParse(value.trim().toLowerCase());
+        if (!parsedEffort.success) {
+          throw new Error(
+            `Invalid value for "--effort": ${value} (expected: low, medium, or high)`,
+          );
+        }
+        effort = parsedEffort.data;
+      } else if (arg === "--max-bytes") {
+        maxBytes = parsePositiveInt(value, "--max-bytes");
+      }
+    } else if (arg.startsWith("-")) {
+      throw new Error(`Unknown option for "agentroll read": ${arg}`);
+    } else if (url === undefined) {
+      url = arg;
+    } else {
+      throw new Error(`Unexpected positional argument for "agentroll read": ${arg}`);
+    }
+  }
+
+  return {
+    dir: path.resolve(defaultCwd, dir ?? "."),
+    ...(url !== undefined ? { url } : {}),
+    ...(ask !== undefined ? { ask } : {}),
+    ...(outPath !== undefined ? { outPath: path.resolve(defaultCwd, outPath) } : {}),
+    noLlm,
+    ...(cli !== undefined ? { cli } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(effort !== undefined ? { effort } : {}),
     ...(maxBytes !== undefined ? { maxBytes } : {}),
     help,
   };
@@ -781,6 +891,51 @@ export async function runCli(
             : []),
         ].join("\n"),
       );
+      return 0;
+    }
+
+    if (command === "read") {
+      const parsed = parseReadArgs(rest, cwd);
+      if (parsed.help) {
+        io.stdout(HELP_TEXT.trimEnd());
+        return 0;
+      }
+      if (!parsed.url) {
+        throw new Error(
+          'Usage: agentroll read <url> [--ask "<question>"] [--dir <dir>] [--cli auto|agy|claude|codex] [--model <name>] [--effort low|medium|high] [--no-llm] [--max-bytes <n>] [--out <file>]',
+        );
+      }
+      const result = await runRead({
+        url: parsed.url,
+        dir: parsed.dir,
+        ...(parsed.ask !== undefined ? { ask: parsed.ask } : {}),
+        ...(parsed.outPath !== undefined ? { outPath: parsed.outPath } : {}),
+        noLlm: parsed.noLlm,
+        ...(parsed.cli !== undefined ? { cli: parsed.cli } : {}),
+        ...(parsed.model !== undefined ? { model: parsed.model } : {}),
+        ...(parsed.effort !== undefined ? { effort: parsed.effort } : {}),
+        ...(parsed.maxBytes !== undefined ? { maxBytes: parsed.maxBytes } : {}),
+        ...(io.env !== undefined ? { env: io.env } : {}),
+        ...(io.fetchImpl !== undefined ? { fetchImpl: io.fetchImpl } : {}),
+        ...(io.cliRunner !== undefined ? { cliRunner: io.cliRunner } : {}),
+        ...(io.checkCliCommand !== undefined ? { checkCliCommand: io.checkCliCommand } : {}),
+        stderr: io.stderr,
+      });
+      if (result.outPath) {
+        io.stdout(
+          [
+            `Read output written to ${result.outPath}`,
+            `  Source: ${result.url}`,
+            `  Mode:   ${
+              result.mode === "llm"
+                ? `isolated 0-tools LLM${result.modelLabel ? ` (${result.modelLabel})` : ""}`
+                : "deterministic (--no-llm)"
+            }`,
+          ].join("\n"),
+        );
+      } else {
+        io.stdout(result.markdown.trimEnd());
+      }
       return 0;
     }
 

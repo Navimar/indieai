@@ -647,7 +647,7 @@ function buildIsolatedUserPrompt(
   ].join("\n");
 }
 
-function extractJsonText(raw: string): string {
+export function extractJsonText(raw: string): string {
   const trimmed = raw.trim();
   const fenced = /^```(?:json)?\s*\n?([\s\S]*?)\n?```$/i.exec(trimmed);
   if (fenced?.[1]) {
@@ -735,21 +735,31 @@ function parseProviderResponseContent(provider: LlmProvider, responseJson: unkno
   return text;
 }
 
-/**
- * Execute an isolated 0-tools LLM call (no tools/functions/FS/shell/network access)
- * and return strictly validated, post-sanitized structured digest JSON.
- */
-export async function runIsolatedZeroToolsDigest(
-  input: RunIsolatedDigestInput,
-): Promise<DigestLlmOutput> {
-  const { tasteProfile, blocks, config } = input;
-  if (blocks.length === 0) {
-    return { items: [] };
-  }
+export interface RunIsolatedHttpPromptInput {
+  systemPrompt: string;
+  userPrompt: string;
+  config: IsolatedLlmConfig;
+  fetchImpl?: typeof fetch;
+}
 
+export interface RunIsolatedCliPromptInput {
+  systemPrompt: string;
+  userPrompt: string;
+  config: IsolatedCliConfig;
+  env?: Record<string, string | undefined>;
+  runner?: CliReaderRunner;
+}
+
+/**
+ * Execute a stateless 0-tools HTTP LLM prompt (no tools/functions/FS/shell/network access)
+ * and return the raw text output from the model.
+ */
+export async function runIsolatedHttpPrompt(
+  input: RunIsolatedHttpPromptInput,
+): Promise<string> {
+  const { systemPrompt, userPrompt, config } = input;
   const fetchImpl = input.fetchImpl ?? globalThis.fetch;
   const timeoutMs = config.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS;
-  const userPrompt = buildIsolatedUserPrompt(tasteProfile, blocks);
 
   let endpoint: string;
   let headers: Record<string, string>;
@@ -767,7 +777,7 @@ export async function runIsolatedZeroToolsDigest(
       temperature: 0.2,
       response_format: { type: "json_object" },
       messages: [
-        { role: "system", content: ISOLATED_SYSTEM_PROMPT },
+        { role: "system", content: systemPrompt },
         { role: "user", content: userPrompt },
       ],
     };
@@ -783,7 +793,7 @@ export async function runIsolatedZeroToolsDigest(
       model: config.model,
       max_tokens: 4096,
       temperature: 0.2,
-      system: ISOLATED_SYSTEM_PROMPT,
+      system: systemPrompt,
       messages: [{ role: "user", content: userPrompt }],
     };
   } else {
@@ -794,7 +804,7 @@ export async function runIsolatedZeroToolsDigest(
     // Explicitly NO `tools` or `toolConfig` fields.
     body = {
       systemInstruction: {
-        parts: [{ text: ISOLATED_SYSTEM_PROMPT }],
+        parts: [{ text: systemPrompt }],
       },
       contents: [
         {
@@ -840,7 +850,28 @@ export async function runIsolatedZeroToolsDigest(
     );
   }
 
-  const rawModelText = parseProviderResponseContent(config.provider, parsedEnvelope);
+  return parseProviderResponseContent(config.provider, parsedEnvelope);
+}
+
+/**
+ * Execute an isolated 0-tools LLM call (no tools/functions/FS/shell/network access)
+ * and return strictly validated, post-sanitized structured digest JSON.
+ */
+export async function runIsolatedZeroToolsDigest(
+  input: RunIsolatedDigestInput,
+): Promise<DigestLlmOutput> {
+  const { tasteProfile, blocks, config } = input;
+  if (blocks.length === 0) {
+    return { items: [] };
+  }
+
+  const userPrompt = buildIsolatedUserPrompt(tasteProfile, blocks);
+  const rawModelText = await runIsolatedHttpPrompt({
+    systemPrompt: ISOLATED_SYSTEM_PROMPT,
+    userPrompt,
+    config,
+    ...(input.fetchImpl !== undefined ? { fetchImpl: input.fetchImpl } : {}),
+  });
   return parseAndValidateDigestOutput(rawModelText);
 }
 
@@ -1044,6 +1075,7 @@ export function buildCliReaderInvocation(params: {
   cli: LlmCliProvider;
   model?: string;
   effort?: LlmEffort;
+  systemPrompt?: string;
   userPrompt: string;
   env?: Record<string, string | undefined>;
 }): {
@@ -1053,6 +1085,7 @@ export function buildCliReaderInvocation(params: {
   env: Record<string, string | undefined>;
 } {
   const { cli, userPrompt } = params;
+  const systemPrompt = params.systemPrompt ?? ISOLATED_SYSTEM_PROMPT;
   const model = params.model?.trim() || DEFAULT_CLI_MODELS[cli];
   const effort: LlmEffort = params.effort ?? DEFAULT_LLM_EFFORT;
   const childEnv: Record<string, string | undefined> = { ...(params.env ?? process.env) };
@@ -1070,7 +1103,7 @@ export function buildCliReaderInvocation(params: {
       args.push("--model", model);
     }
     args.push("--effort", effort);
-    args.push("-p", `${ISOLATED_SYSTEM_PROMPT}\n\n${userPrompt}`);
+    args.push("-p", `${systemPrompt}\n\n${userPrompt}`);
     return {
       command: "agy",
       args,
@@ -1093,7 +1126,7 @@ export function buildCliReaderInvocation(params: {
       "--output-format",
       "text",
       "--system-prompt",
-      ISOLATED_SYSTEM_PROMPT,
+      systemPrompt,
     ];
     if (model) {
       args.push("--model", model);
@@ -1121,7 +1154,7 @@ export function buildCliReaderInvocation(params: {
   return {
     command: "codex",
     args,
-    stdin: `${ISOLATED_SYSTEM_PROMPT}\n\n${userPrompt}\n`,
+    stdin: `${systemPrompt}\n\n${userPrompt}\n`,
     env: childEnv,
   };
 }
@@ -1218,24 +1251,20 @@ export async function defaultCliReaderRunner(
 }
 
 /**
- * Execute an isolated 0-tools digest through a local subscription CLI (agy, claude, or codex)
- * inside a fresh empty temporary directory (deleted in finally) and strictly validate the JSON output.
+ * Execute an isolated 0-tools prompt through a local subscription CLI (agy, claude, or codex)
+ * inside a fresh empty temporary directory (deleted in finally) and return raw stdout.
  */
-export async function runIsolatedCliDigest(
-  input: RunIsolatedCliDigestInput,
-): Promise<DigestLlmOutput> {
-  const { tasteProfile, blocks, config } = input;
-  if (blocks.length === 0) {
-    return { items: [] };
-  }
-
+export async function runIsolatedCliPrompt(
+  input: RunIsolatedCliPromptInput,
+): Promise<string> {
+  const { systemPrompt, userPrompt, config } = input;
   const runner = input.runner ?? defaultCliReaderRunner;
   const timeoutMs = config.timeoutMs ?? DEFAULT_CLI_TIMEOUT_MS;
-  const userPrompt = buildIsolatedUserPrompt(tasteProfile, blocks);
   const invocation = buildCliReaderInvocation({
     cli: config.cli,
     ...(config.model !== undefined ? { model: config.model } : {}),
     ...(config.effort !== undefined ? { effort: config.effort } : {}),
+    systemPrompt,
     userPrompt,
     ...(input.env !== undefined ? { env: input.env } : {}),
   });
@@ -1267,8 +1296,31 @@ export async function runIsolatedCliDigest(
       );
     }
 
-    return parseAndValidateDigestOutput(runResult.stdout);
+    return runResult.stdout;
   } finally {
     await rm(sandboxDir, { recursive: true, force: true });
   }
+}
+
+/**
+ * Execute an isolated 0-tools digest through a local subscription CLI (agy, claude, or codex)
+ * inside a fresh empty temporary directory (deleted in finally) and strictly validate the JSON output.
+ */
+export async function runIsolatedCliDigest(
+  input: RunIsolatedCliDigestInput,
+): Promise<DigestLlmOutput> {
+  const { tasteProfile, blocks, config } = input;
+  if (blocks.length === 0) {
+    return { items: [] };
+  }
+
+  const userPrompt = buildIsolatedUserPrompt(tasteProfile, blocks);
+  const stdout = await runIsolatedCliPrompt({
+    systemPrompt: ISOLATED_SYSTEM_PROMPT,
+    userPrompt,
+    config,
+    ...(input.env !== undefined ? { env: input.env } : {}),
+    ...(input.runner !== undefined ? { runner: input.runner } : {}),
+  });
+  return parseAndValidateDigestOutput(stdout);
 }
