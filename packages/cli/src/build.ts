@@ -2011,7 +2011,7 @@ export async function buildNode(options: BuildNodeOptions): Promise<BuildNodeRes
   const hasInvite = await isFile(invitePath);
   const inviteContent = hasInvite ? ensureTrailingNewline(await readFile(invitePath, "utf8")) : undefined;
 
-  // 6. Run deterministic DLP scan BEFORE writing any output to dist/
+  // 6. Run deterministic DLP scan (including optional .agentroll/denylist.txt) BEFORE writing any output to dist/
   const dlpResult = await scanNodeForDlp(dir, {
     allowlist: config.dlp?.allowlist ?? [],
   });

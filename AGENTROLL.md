@@ -90,6 +90,7 @@ Before running `agentroll build`, verify that **none** of the following appear i
 - [ ] **0 private network addresses:** No internal, LAN, Tailscale, or home IPs (`127.0.0.1`, `10.x.x.x`, `192.168.x.x`, etc.).
 - [ ] **0 local filesystem paths:** No `/Users/...`, `/home/...`, `C:\...`, or machine-specific usernames/hostnames.
 - [ ] **0 NDA / unrelated private context:** No client data, confidential metrics, or mentions of unrelated private projects.
+- [ ] **Local private denylist (optional, recommended):** Put private client names, NDA codenames, unrelated project names, or internal domains in git-ignored `.agentroll/denylist.txt` (one term/phrase per line, `#` comments and empty lines ignored, minimum 3 characters). `agentroll build` enforces it automatically with 0 LLM tokens before writing `dist/` and masks matched values in build logs.
 
 ---
 
@@ -112,8 +113,14 @@ Before running `agentroll build`, verify that **none** of the following appear i
    ```bash
    agentroll build
    ```
-   - Confirm **0 schema errors** and **0 DLP violations**.
+   - Confirm **0 schema errors**, **0 DLP violations**, and **0 `.agentroll/denylist.txt` matches**.
 
-4. **Human-in-the-Loop before external actions:**
-   - Show the user a concise summary/diff (or `agentroll deploy --dry-run` output).
+4. **Human-in-the-Loop & Diff Review Protocol before external actions:**
+   - **Small edits (`git diff` up to ~100 lines):** after `agentroll build` passes (0 DLP, 0 denylist), show the human the concise `git diff` + `agentroll deploy --dry-run` output → wait for explicit `Approve` → deploy.
+   - **Large publications / long L2 chapters (`git diff` over ~100 lines):** do **not** force the human to proofread a wall of text by hand. After `agentroll build` passes (0 DLP, 0 denylist), pass the `git diff` to a **separate clean auditor session** (preferably a different model) that returns a compact **5–8 line Privacy & Fact Audit** directly to the human:
+     - What was substantively added or changed.
+     - Exhaustive list of all new names, companies, projects, and external URLs.
+     - Any potential NDA/private details or questionable/unverified claims.
+     - Verdict: `SAFE` or `NEEDS_EDIT`.
+     The human reviews the short audit report (and any flagged lines) and then gives explicit `Approve` for `agentroll deploy`.
    - **Never** run `agentroll deploy`, `agentroll mention`, `agentroll comment`, or `git push` without explicit human approval.

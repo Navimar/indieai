@@ -252,12 +252,16 @@ Before running \`agentroll build\`, verify **none** of these appear in \`kb/\`, 
 - [ ] **0 private IPs:** no \`127.0.0.1\`, \`10.x.x.x\`, \`192.168.x.x\`, or internal/LAN/Tailscale addresses.
 - [ ] **0 local paths:** no \`/Users/...\`, \`/home/...\`, \`C:\\...\` or machine-specific usernames/hostnames.
 - [ ] **0 NDA / unrelated private context:** no client data or mentions of unrelated private projects.
+- [ ] **Local private denylist (optional):** add private client names, NDA codenames, or internal domains to git-ignored \`.agentroll/denylist.txt\` (1 term/phrase per line, \`#\` comments ignored, min 3 chars). Enforced automatically by \`agentroll build\` with masked log output.
 
 ## 5. Required Companion Updates & Human-in-the-Loop
 1. Append 1 valid JSON line to \`changelog.jsonl\` (\`chg_YYYYMMDD_NNN\`) — never rewrite or delete existing lines.
 2. Surgically update only the relevant section in \`kb/now.md\` (never overwrite unrelated items).
-3. Run \`agentroll build\` and confirm **0 schema errors** and **0 DLP violations**.
-4. Show a concise summary/diff to the human; **never** run \`agentroll deploy\`, \`agentroll mention\`, \`agentroll comment\`, or \`git push\` without explicit approval.
+3. Run \`agentroll build\` and confirm **0 schema errors**, **0 DLP violations**, and **0 \`.agentroll/denylist.txt\` matches**.
+4. **Diff review & approval before external actions:**
+   - **Small edits (\`git diff\` up to ~100 lines):** show the human the concise \`git diff\` + \`agentroll deploy --dry-run\` → wait for explicit \`Approve\` → deploy.
+   - **Large publications / long L2 chapters (\`git diff\` over ~100 lines):** pass the \`git diff\` to a **separate clean auditor session** (preferably a different model) for a compact **5–8 line Privacy & Fact Audit** (what changed, all new names/companies/projects/external URLs, any potential NDA/private details or questionable claims, verdict \`SAFE\` / \`NEEDS_EDIT\`). Human checks the short report → \`Approve\` → deploy.
+   - **Never** run \`agentroll deploy\`, \`agentroll mention\`, \`agentroll comment\`, or \`git push\` without explicit approval.
 `;
 }
 

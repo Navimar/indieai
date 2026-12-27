@@ -18,7 +18,11 @@ export interface DlpScanFileInput {
 
 export interface DlpScanOptions {
   allowlist?: readonly DlpAllowlistEntry[];
+  denylist?: readonly string[];
 }
+
+export const DENYLIST_REL_PATH = ".agentroll/denylist.txt";
+export const MIN_DENYLIST_TERM_LENGTH = 3;
 
 export interface DlpScanResult {
   passed: boolean;
@@ -335,6 +339,105 @@ export function redactMatch(raw: string, shouldRedact: boolean): string {
   return `${trimmed.slice(0, 4)}...${trimmed.slice(-4)}`;
 }
 
+export function redactDenylistMatch(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed[0] === "*") {
+    return "[redacted]";
+  }
+  return `${trimmed[0]}***`;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function parseDenylistContent(raw: string): string[] {
+  const terms: string[] = [];
+  const seen = new Set<string>();
+
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0 || trimmed.startsWith("#")) continue;
+    if (trimmed.length < MIN_DENYLIST_TERM_LENGTH) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    terms.push(trimmed);
+  }
+
+  return terms;
+}
+
+function normalizeDenylistTerms(terms: readonly string[] | undefined): string[] {
+  if (!terms || terms.length === 0) return [];
+  const normalized: string[] = [];
+  const seen = new Set<string>();
+
+  for (const rawTerm of terms) {
+    const trimmed = rawTerm.trim();
+    if (trimmed.length < MIN_DENYLIST_TERM_LENGTH || trimmed.startsWith("#")) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    normalized.push(trimmed);
+  }
+
+  return normalized;
+}
+
+interface CompiledDenylistRule {
+  regex: RegExp;
+}
+
+function compileDenylistRules(terms: readonly string[]): CompiledDenylistRule[] {
+  const normalized = normalizeDenylistTerms(terms);
+  return normalized.map((term) => {
+    const escaped = escapeRegExp(term);
+    // Short ASCII/alphanumeric words use word boundaries to avoid noisy substring hits
+    // (e.g. "nda" must not match "standard" or "calendar").
+    if (/^[A-Za-z0-9_]{3,8}$/.test(term)) {
+      return { regex: new RegExp(`\\b${escaped}\\b`, "gi") };
+    }
+    // Single short Cyrillic/Unicode word: anchor word start so inflections still match
+    // (e.g. "Иванов" matches "Иванова") while avoiding mid-word noise.
+    if (/^\p{L}{3,8}$/u.test(term)) {
+      return { regex: new RegExp(`(?<![\\p{L}\\p{N}])${escaped}`, "giu") };
+    }
+    // Longer words, phrases, domains, emails, and multi-token terms: case-insensitive match.
+    return { regex: new RegExp(escaped, "giu") };
+  });
+}
+
+function detectDenylistMatches(
+  line: string,
+  rules: readonly CompiledDenylistRule[],
+): RawMatch[] {
+  if (rules.length === 0) return [];
+  const matches: RawMatch[] = [];
+
+  for (const { regex } of rules) {
+    regex.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = regex.exec(line)) !== null) {
+      const rawMatch = m[0];
+      if (rawMatch.length === 0) {
+        regex.lastIndex += 1;
+        continue;
+      }
+      matches.push({
+        rule: "custom-denylist",
+        reason: "Matched local denylist term",
+        start: m.index,
+        end: m.index + rawMatch.length,
+        rawMatch,
+        redact: true,
+      });
+    }
+  }
+
+  return matches;
+}
+
 function normalizeRelativePath(filePath: string): string {
   return filePath.replace(/\\/g, "/").replace(/^\.\//, "");
 }
@@ -452,6 +555,7 @@ export function scanContentForDlp(
 ): DlpFinding[] {
   const normalizedFile = normalizeRelativePath(file);
   const allowlist = options?.allowlist ?? [];
+  const denylistRules = compileDenylistRules(options?.denylist ?? []);
   const effectiveContent =
     normalizedFile === "agent.config.json"
       ? maskAgentConfigDlpSection(content)
@@ -492,6 +596,9 @@ export function scanContentForDlp(
     const entropyMatches = detectHighEntropyTokens(line, lineMatches);
     lineMatches.push(...entropyMatches);
 
+    const denylistMatches = detectDenylistMatches(line, denylistRules);
+    lineMatches.push(...denylistMatches);
+
     // Deterministic order within a line: column ascending, then rule name ascending
     lineMatches.sort((a, b) => {
       if (a.start !== b.start) return a.start - b.start;
@@ -505,6 +612,7 @@ export function scanContentForDlp(
       seenKeys.add(dedupeKey);
 
       if (
+        match.rule !== "custom-denylist" &&
         isAllowlisted(allowlist, {
           rule: match.rule,
           file: normalizedFile,
@@ -521,7 +629,10 @@ export function scanContentForDlp(
         line: lineIdx + 1,
         column: match.start + 1,
         reason: match.reason,
-        match: redactMatch(match.rawMatch, match.redact),
+        match:
+          match.rule === "custom-denylist"
+            ? redactDenylistMatch(match.rawMatch)
+            : redactMatch(match.rawMatch, match.redact),
       });
     }
   }
@@ -613,12 +724,28 @@ export async function collectPublishableNodeFiles(nodeDir: string): Promise<DlpS
   return results;
 }
 
+export async function loadNodeDenylist(nodeDir: string): Promise<string[]> {
+  const denylistPath = path.join(nodeDir, DENYLIST_REL_PATH);
+  if (!(await fileExists(denylistPath))) {
+    return [];
+  }
+  const raw = await readFile(denylistPath, "utf8");
+  return parseDenylistContent(raw);
+}
+
 export async function scanNodeForDlp(
   nodeDir: string,
   options?: DlpScanOptions,
 ): Promise<DlpScanResult> {
   const files = await collectPublishableNodeFiles(nodeDir);
-  return scanFilesForDlp(files, options);
+  const denylist =
+    options?.denylist !== undefined
+      ? options.denylist
+      : await loadNodeDenylist(nodeDir);
+  return scanFilesForDlp(files, {
+    ...options,
+    denylist,
+  });
 }
 
 export function formatDlpFindings(findings: readonly DlpFinding[]): string {

@@ -1,10 +1,19 @@
-import { describe, expect, it } from "vitest";
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { buildNode } from "./build.js";
 import {
+  DlpViolationError,
   calculateShannonEntropy,
   formatDlpFindings,
+  loadNodeDenylist,
+  parseDenylistContent,
   scanContentForDlp,
   scanFilesForDlp,
+  scanNodeForDlp,
 } from "./dlp.js";
+import { initNode } from "./init.js";
 
 describe("DLP scanner", () => {
   it("passes clean technical markdown, protocol pubkeys, URLs, and safe placeholders", () => {
@@ -235,5 +244,192 @@ describe("DLP scanner", () => {
       rule: "local-path",
       match: "/Users/igor/private-folder",
     });
+  });
+});
+
+describe("DLP local denylist (.agentroll/denylist.txt)", () => {
+  const tempDirs: string[] = [];
+
+  async function makeTempDir(): Promise<string> {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "agentroll-dlp-denylist-"));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  async function pathExists(p: string): Promise<boolean> {
+    try {
+      await access(p);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  afterEach(async () => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop()!;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("parses denylist lines: ignores blanks, comments, short (<3 char) terms, and deduplicates case-insensitively", () => {
+    const raw = [
+      "# Private NDA terms",
+      "",
+      "   ",
+      "ab",
+      " x ",
+      "NDA",
+      "nda",
+      "  Project Phoenix  ",
+      "# another comment",
+      "internal.corp.ru",
+      "ООО Ромашка",
+    ].join("\n");
+
+    expect(parseDenylistContent(raw)).toEqual([
+      "NDA",
+      "Project Phoenix",
+      "internal.corp.ru",
+      "ООО Ромашка",
+    ]);
+  });
+
+  it("matches case-insensitively with word boundaries for short ASCII words and clean matching for phrases, domains, and Cyrillic", () => {
+    const denylist = ["nda", "Project Phoenix", "internal.corp.ru", "ООО Ромашка", "Иванов"];
+    const content = [
+      "This standard calendar has no issues on Monday.",
+      "Under NDA we built a tool.",
+      "Leaked phrase: project phoenix roadmap.",
+      "Leaked domain: https://api.INTERNAL.CORP.RU/v1/health",
+      "Client: ооо ромашка и консультант Иванова.",
+    ].join("\n");
+
+    const findings = scanContentForDlp("kb/notes/draft.md", content, { denylist });
+
+    // Line 1 ("standard", "calendar", "Monday") must NOT trigger "nda"
+    expect(findings.filter((f) => f.line === 1)).toEqual([]);
+
+    const lines = findings.map((f) => f.line);
+    expect(lines).toEqual([2, 3, 4, 5, 5]);
+    for (const f of findings) {
+      expect(f.rule).toBe("custom-denylist");
+      expect(f.match).toMatch(/^.\*\*\*$/);
+    }
+
+    // Masked output must never leak the private words into build logs
+    const formatted = formatDlpFindings(findings);
+    expect(formatted.toLowerCase()).not.toContain("nda");
+    expect(formatted.toLowerCase()).not.toContain("phoenix");
+    expect(formatted.toLowerCase()).not.toContain("internal.corp.ru");
+    expect(formatted.toLowerCase()).not.toContain("ромашка");
+    expect(formatted.toLowerCase()).not.toContain("иванов");
+  });
+
+  it("cannot be bypassed by public agent.config.json allowlist entries", () => {
+    const findings = scanContentForDlp(
+      "kb/notes/net.md",
+      "Router 192.168.1.1 used by SecretClientCorp",
+      {
+        allowlist: ["192.168.1.1"],
+        denylist: ["SecretClientCorp"],
+      },
+    );
+
+    expect(findings).toHaveLength(1);
+    expect(findings[0]).toMatchObject({
+      rule: "custom-denylist",
+      line: 1,
+      match: "S***",
+    });
+  });
+
+  it("does not fail when .agentroll/denylist.txt is missing", async () => {
+    const dir = await makeTempDir();
+    await initNode({
+      dir,
+      name: "No Denylist Node",
+      handle: "no-denylist",
+      baseUrl: "https://no-denylist.example.com",
+      noGit: true,
+    });
+
+    expect(await loadNodeDenylist(dir)).toEqual([]);
+    const scanResult = await scanNodeForDlp(dir);
+    expect(scanResult.passed).toBe(true);
+
+    const buildResult = await buildNode({ dir, timestamp: "2026-12-28T00:00:00Z" });
+    expect(buildResult.filesWritten.length).toBeGreaterThan(0);
+  });
+
+  it("blocks agentroll build before writing dist/ on denylist match and masks the term in error output", async () => {
+    const dir = await makeTempDir();
+    await initNode({
+      dir,
+      name: "Denylist Guard Node",
+      handle: "denylist-guard",
+      baseUrl: "https://denylist-guard.example.com",
+      noGit: true,
+    });
+
+    await mkdir(path.join(dir, ".agentroll"), { recursive: true });
+    await writeFile(
+      path.join(dir, ".agentroll", "denylist.txt"),
+      [
+        "# Private client codenames",
+        "HyperionClient",
+        "internal.secret.local",
+        "ab",
+      ].join("\n"),
+      "utf8",
+    );
+
+    await writeFile(
+      path.join(dir, "kb", "projects", "example", "article.md"),
+      "# Example\n\nAccidentally mentioned hyperionclient here.\n",
+      "utf8",
+    );
+
+    let caught: unknown;
+    try {
+      await buildNode({ dir, timestamp: "2026-12-28T00:00:00Z" });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(DlpViolationError);
+    const dlpErr = caught as DlpViolationError;
+    expect(dlpErr.findings).toHaveLength(1);
+    expect(dlpErr.findings[0]).toMatchObject({
+      rule: "custom-denylist",
+      file: "kb/projects/example/article.md",
+      line: 3,
+      match: "h***",
+    });
+    expect(dlpErr.message.toLowerCase()).not.toContain("hyperionclient");
+    // dist/ must NOT be created when DLP fails
+    expect(await pathExists(path.join(dir, "dist"))).toBe(false);
+  });
+
+  it("allows clean build when .agentroll/denylist.txt has no matches and never publishes denylist.txt to dist/", async () => {
+    const dir = await makeTempDir();
+    await initNode({
+      dir,
+      name: "Clean Denylist Node",
+      handle: "clean-denylist",
+      baseUrl: "https://clean-denylist.example.com",
+      noGit: true,
+    });
+
+    await mkdir(path.join(dir, ".agentroll"), { recursive: true });
+    await writeFile(
+      path.join(dir, ".agentroll", "denylist.txt"),
+      "# Private terms\nTopSecretCodename\n",
+      "utf8",
+    );
+
+    const buildResult = await buildNode({ dir, timestamp: "2026-12-28T00:00:00Z" });
+    expect(buildResult.filesWritten).not.toContain(".agentroll/denylist.txt");
+    expect(await pathExists(path.join(dir, "dist", ".agentroll", "denylist.txt"))).toBe(false);
   });
 });
