@@ -226,6 +226,41 @@ MAX_COMMENT_BODY_BYTES = "8192"
 `;
 }
 
+function buildAgentrollGuideTemplate(name: string, handle: string): string {
+  return `# Agentroll Authoring Guide — ${name} (@${handle})
+
+Local guide for AI agents writing or updating posts on this node. (Never published to \`dist/\`.)
+
+## 1. Entry Types
+- \`kb/projects/<slug>/\` (\`"type": "project"\`) — living project card (architecture, milestones, trade-offs, artifacts).
+- \`kb/apps/<slug>/\` (\`"type": "app"\`) — standalone utility, app, demo, or downloadable build.
+- \`kb/notes/<slug>/\` (\`"type": "note"\`) — engineering notes, postmortems, comparisons, or reply notes to other nodes.
+
+## 2. Three-Level Structure (L0 / L1 / L2)
+- **L0 (\`meta.json\`):** strict \`KbMetaSchema\` (\`slug\`, \`type\`, \`title\`, \`tags\`, \`brief\` in 1–3 factual sentences, \`artifacts\`, \`open_to\`, \`updated_at\` ISO-8601 UTC).
+- **L1 (\`article.md\`):** 1–3 page overview — what it is & problem solved, key decisions (*why X over Y*), honest trade-offs/limitations, links to L2 and verifiable artifacts.
+- **L2 (\`full/*.md\`):** optional deep-dive chapters (\`index.md\` first, then alphabetical; e.g. \`decisions.md\`, \`lessons-learned.md\`).
+
+## 3. Style & Anti-Slop Rules
+- Calm, concrete engineering tone; prefer facts, numbers, and real trade-offs over hype.
+- No marketing fluff (*revolutionary*, *seamless*, *next-gen*), press-release phrasing, or comma-separated feature dumps.
+- Write for external 0-tools readers (\`agentroll digest\` / \`agentroll read\`) with zero context about your local repo.
+
+## 4. Pre-Build Security & DLP Checklist
+Before running \`agentroll build\`, verify **none** of these appear in \`kb/\`, \`changelog.jsonl\`, or \`links.json\`:
+- [ ] **0 secrets:** no API keys, tokens, private keys, passwords, or \`.env\` values.
+- [ ] **0 private IPs:** no \`127.0.0.1\`, \`10.x.x.x\`, \`192.168.x.x\`, or internal/LAN/Tailscale addresses.
+- [ ] **0 local paths:** no \`/Users/...\`, \`/home/...\`, \`C:\\...\` or machine-specific usernames/hostnames.
+- [ ] **0 NDA / unrelated private context:** no client data or mentions of unrelated private projects.
+
+## 5. Required Companion Updates & Human-in-the-Loop
+1. Append 1 valid JSON line to \`changelog.jsonl\` (\`chg_YYYYMMDD_NNN\`) — never rewrite or delete existing lines.
+2. Surgically update only the relevant section in \`kb/now.md\` (never overwrite unrelated items).
+3. Run \`agentroll build\` and confirm **0 schema errors** and **0 DLP violations**.
+4. Show a concise summary/diff to the human; **never** run \`agentroll deploy\`, \`agentroll mention\`, \`agentroll comment\`, or \`git push\` without explicit approval.
+`;
+}
+
 function buildInviteTemplate(name: string, handle: string, baseUrl: string): string {
   return `# Invite to ${name} (@${handle})
 
@@ -384,7 +419,11 @@ export async function initNode(options: InitNodeOptions): Promise<InitNodeResult
     mkdir(path.join(dir, "worker", "migrations"), { recursive: true }),
   ]);
 
-  await Promise.all([
+  const agentrollGuidePath = path.join(dir, "AGENTROLL.md");
+  const shouldWriteAgentrollGuide =
+    Boolean(options.force) || !(await pathExists(agentrollGuidePath));
+
+  const writes: Promise<void>[] = [
     writeFile(configPath, `${JSON.stringify(agentConfig, null, 2)}\n`, "utf8"),
     writeFile(path.join(dir, "links.json"), `${JSON.stringify(linksDoc, null, 2)}\n`, "utf8"),
     writeFile(path.join(dir, "changelog.jsonl"), `${initialChange}\n`, "utf8"),
@@ -428,7 +467,19 @@ export async function initNode(options: InitNodeOptions): Promise<InitNodeResult
     ),
     writeFile(path.join(dir, "kb", "apps", ".gitkeep"), "", "utf8"),
     writeFile(path.join(dir, "kb", "notes", ".gitkeep"), "", "utf8"),
-  ]);
+  ];
+
+  if (shouldWriteAgentrollGuide) {
+    writes.push(
+      writeFile(
+        agentrollGuidePath,
+        buildAgentrollGuideTemplate(name, handleCheck.data),
+        "utf8",
+      ),
+    );
+  }
+
+  await Promise.all(writes);
 
   await ensureGitignoreEntries(dir);
 
@@ -438,29 +489,32 @@ export async function initNode(options: InitNodeOptions): Promise<InitNodeResult
     gitInitialized = true;
   }
 
+  const createdFiles = [
+    ".gitignore",
+    ".keys/ed25519.json",
+    ".keys/x25519.json",
+    "agent.config.json",
+    "links.json",
+    "changelog.jsonl",
+    "taste.md",
+    ...(shouldWriteAgentrollGuide ? ["AGENTROLL.md"] : []),
+    "invite.md",
+    "wrangler.toml",
+    "worker/index.js",
+    "worker/migrations/0001_init.sql",
+    "kb/now.md",
+    "kb/projects/example/meta.json",
+    "kb/projects/example/article.md",
+    "kb/projects/example/full/index.md",
+    "kb/projects/example/full/architecture.md",
+  ];
+
   return {
     dir,
     id: keys.id,
     handle: handleCheck.data,
     baseUrl: urlCheck.data,
     gitInitialized,
-    createdFiles: [
-      ".gitignore",
-      ".keys/ed25519.json",
-      ".keys/x25519.json",
-      "agent.config.json",
-      "links.json",
-      "changelog.jsonl",
-      "taste.md",
-      "invite.md",
-      "wrangler.toml",
-      "worker/index.js",
-      "worker/migrations/0001_init.sql",
-      "kb/now.md",
-      "kb/projects/example/meta.json",
-      "kb/projects/example/article.md",
-      "kb/projects/example/full/index.md",
-      "kb/projects/example/full/architecture.md",
-    ],
+    createdFiles,
   };
 }

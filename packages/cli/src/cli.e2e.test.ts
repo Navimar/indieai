@@ -904,4 +904,58 @@ describe("agentroll init and build e2e", () => {
     const copiedIco = await readFile(path.join(dir, "dist/favicon.ico"));
     expect(copiedIco.equals(customIco)).toBe(true);
   });
+
+  it("creates starter AGENTROLL.md on init, preserves existing without --force, and never copies it to dist/", async () => {
+    // 1. Fresh init creates AGENTROLL.md and build does not publish it to dist/
+    const freshDir = await makeTempDir();
+    const freshInit = await initNode({
+      dir: freshDir,
+      name: "Guide Node",
+      handle: "guide-node",
+      baseUrl: "https://guide.example.com",
+      noGit: true,
+    });
+
+    expect(freshInit.createdFiles).toContain("AGENTROLL.md");
+    const guide = await readFile(path.join(freshDir, "AGENTROLL.md"), "utf8");
+    expect(guide).toContain("Agentroll Authoring Guide");
+    expect(guide).toContain("L0 / L1 / L2");
+    expect(guide).toContain("Anti-Slop");
+    expect(guide).toContain("DLP");
+
+    const buildResult = await buildNode({
+      dir: freshDir,
+      timestamp: "2026-12-28T00:00:00Z",
+    });
+    expect(buildResult.filesWritten).not.toContain("AGENTROLL.md");
+    expect(await exists(path.join(freshDir, "dist", "AGENTROLL.md"))).toBe(false);
+
+    // 2. Pre-existing AGENTROLL.md is preserved without --force, and overwritten with --force
+    const preseededDir = await makeTempDir();
+    const customGuide = "# Custom Local Agentroll Guide\n";
+    await writeFile(path.join(preseededDir, "AGENTROLL.md"), customGuide, "utf8");
+
+    const preservedInit = await initNode({
+      dir: preseededDir,
+      name: "Preseeded Node",
+      handle: "preseeded-node",
+      baseUrl: "https://preseeded.example.com",
+      noGit: true,
+    });
+    expect(preservedInit.createdFiles).not.toContain("AGENTROLL.md");
+    expect(await readFile(path.join(preseededDir, "AGENTROLL.md"), "utf8")).toBe(customGuide);
+
+    const forcedInit = await initNode({
+      dir: preseededDir,
+      name: "Preseeded Node",
+      handle: "preseeded-node",
+      baseUrl: "https://preseeded.example.com",
+      noGit: true,
+      force: true,
+    });
+    expect(forcedInit.createdFiles).toContain("AGENTROLL.md");
+    expect(await readFile(path.join(preseededDir, "AGENTROLL.md"), "utf8")).toContain(
+      "Agentroll Authoring Guide",
+    );
+  });
 });
