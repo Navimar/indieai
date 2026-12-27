@@ -13,6 +13,7 @@ import {
   CreateMentionResponseSchema,
   HASHCASH_ALGORITHM,
   MentionsListResponseSchema,
+  OwnerCommentsListResponseSchema,
   createSignedHeaders,
   formatAgentId,
   generateSerializedEd25519KeyPair,
@@ -1821,6 +1822,226 @@ describe("Cloudflare Worker v0.1", () => {
       expect(sinceRes.status).toBe(200);
       const sinceList = MentionsListResponseSchema.parse(await sinceRes.json());
       expect(sinceList.mentions.map((m) => m.id)).toEqual([createdIds[2], createdIds[1]]);
+
+      // Invalid query params -> 400
+      const badLimitRes = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}?limit=0`, {
+          method: "GET",
+          headers: ownerHeaders,
+        }),
+        env,
+      );
+      expect(badLimitRes.status).toBe(400);
+
+      const badSinceRes = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}?since=not-a-timestamp`, {
+          method: "GET",
+          headers: ownerHeaders,
+        }),
+        env,
+      );
+      expect(badSinceRes.status).toBe(400);
+    });
+  });
+
+  describe("GET /comments (owner-only)", () => {
+    it("allows only the node owner with a valid Ed25519 signature and rejects unsigned, friend, and stranger requests without outbound HTTP", async () => {
+      const { worker, env, owner, friend, stranger, getNowSeconds } = await setupFixture();
+      const path = "/comments";
+      const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+      try {
+        // 1. Unsigned -> 401
+        const unsignedRes = await worker.fetch(new Request(`https://igor.workers.dev${path}`), env);
+        expect(unsignedRes.status).toBe(401);
+
+        // 2. Signed by 1st-circle friend -> 403
+        const friendHeaders = await createSignedHeaders({
+          method: "GET",
+          path,
+          body: "",
+          publicKeyHex: friend.publicKeyHex,
+          privateKey: friend.privateKey,
+          timestamp: getNowSeconds(),
+        });
+        const friendRes = await worker.fetch(
+          new Request(`https://igor.workers.dev${path}`, { method: "GET", headers: friendHeaders }),
+          env,
+        );
+        expect(friendRes.status).toBe(403);
+        expect((await friendRes.json() as { error: string }).error).toBe("forbidden");
+
+        // 3. Signed by stranger -> 403
+        const strangerHeaders = await createSignedHeaders({
+          method: "GET",
+          path,
+          body: "",
+          publicKeyHex: stranger.publicKeyHex,
+          privateKey: stranger.privateKey,
+          timestamp: getNowSeconds(),
+        });
+        const strangerRes = await worker.fetch(
+          new Request(`https://igor.workers.dev${path}`, { method: "GET", headers: strangerHeaders }),
+          env,
+        );
+        expect(strangerRes.status).toBe(403);
+
+        // 4. Signed by owner -> 200
+        const ownerHeaders = await createSignedHeaders({
+          method: "GET",
+          path,
+          body: "",
+          publicKeyHex: owner.publicKeyHex,
+          privateKey: owner.privateKey,
+          timestamp: getNowSeconds(),
+        });
+        const ownerRes = await worker.fetch(
+          new Request(`https://igor.workers.dev${path}`, { method: "GET", headers: ownerHeaders }),
+          env,
+        );
+        expect(ownerRes.status).toBe(200);
+        const list = OwnerCommentsListResponseSchema.parse(await ownerRes.json());
+        expect(list.comments).toEqual([]);
+        expect(list.total).toBe(0);
+        expect(list.since).toBeUndefined();
+
+        // 5. Unsupported method -> 405
+        const postRes = await worker.fetch(
+          new Request(`https://igor.workers.dev${path}`, { method: "POST" }),
+          env,
+        );
+        expect(postRes.status).toBe(405);
+        expect(postRes.headers.get("allow")).toBe("GET");
+
+        expect(fetchSpy).not.toHaveBeenCalled();
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    });
+
+    it("fails closed with 403 when /.well-known/agent.json is missing", async () => {
+      const { worker, env, owner, getNowSeconds } = await setupFixture({
+        omitAgentPassportAsset: true,
+      });
+      const path = "/comments";
+      const ownerHeaders = await createSignedHeaders({
+        method: "GET",
+        path,
+        body: "",
+        publicKeyHex: owner.publicKeyHex,
+        privateKey: owner.privateKey,
+        timestamp: getNowSeconds(),
+      });
+      const res = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}`, { method: "GET", headers: ownerHeaders }),
+        env,
+      );
+      expect(res.status).toBe(403);
+    });
+
+    it("returns comments across all slugs sorted newest-first and supports ?limit= and ?since= filters", async () => {
+      const { worker, env, owner, friend, secondFriend, getNowSeconds, advanceTimeSeconds } =
+        await setupFixture();
+
+      const slugs = ["now", "projects/my-game", "notes/harness/v1"] as const;
+      const createdIds: string[] = [];
+      const createdTimestamps: string[] = [];
+
+      for (const [idx, slug] of slugs.entries()) {
+        const sender = idx % 2 === 0 ? friend : secondFriend;
+        const postPath = `/kb/${slug}/comments`;
+        const body = JSON.stringify({
+          body: `Comment #${idx + 1} on ${slug}`,
+          author_name: idx % 2 === 0 ? "Vasya" : "Katya",
+          author_url: idx % 2 === 0 ? "https://vasya.workers.dev" : "https://katya.workers.dev",
+        });
+        const headers = await createSignedHeaders({
+          method: "POST",
+          path: postPath,
+          body,
+          publicKeyHex: sender.publicKeyHex,
+          privateKey: sender.privateKey,
+          timestamp: getNowSeconds(),
+        });
+        const postRes = await worker.fetch(
+          new Request(`https://igor.workers.dev${postPath}`, {
+            method: "POST",
+            headers: { "content-type": "application/json", ...headers },
+            body,
+          }),
+          env,
+        );
+        expect(postRes.status).toBe(201);
+        const parsed = CreateCommentResponseSchema.parse(await postRes.json());
+        createdIds.push(parsed.comment.id);
+        createdTimestamps.push(parsed.comment.created_at);
+        advanceTimeSeconds(60);
+      }
+
+      const path = "/comments";
+      const ownerHeaders = await createSignedHeaders({
+        method: "GET",
+        path,
+        body: "",
+        publicKeyHex: owner.publicKeyHex,
+        privateKey: owner.privateKey,
+        timestamp: getNowSeconds(),
+      });
+
+      // Default list -> all slugs, newest first
+      const allRes = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}`, { method: "GET", headers: ownerHeaders }),
+        env,
+      );
+      expect(allRes.status).toBe(200);
+      const all = OwnerCommentsListResponseSchema.parse(await allRes.json());
+      expect(all.comments.map((c) => c.id)).toEqual([
+        createdIds[2],
+        createdIds[1],
+        createdIds[0],
+      ]);
+      expect(all.comments.map((c) => c.slug)).toEqual([
+        "notes/harness/v1",
+        "projects/my-game",
+        "now",
+      ]);
+      expect(all.total).toBe(3);
+
+      // ?limit=2
+      const limitedRes = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}?limit=2`, {
+          method: "GET",
+          headers: ownerHeaders,
+        }),
+        env,
+      );
+      expect(limitedRes.status).toBe(200);
+      const limited = OwnerCommentsListResponseSchema.parse(await limitedRes.json());
+      expect(limited.comments.map((c) => c.id)).toEqual([createdIds[2], createdIds[1]]);
+      expect(limited.total).toBe(2);
+
+      // ?limit=500 clamped to max 200 (still succeeds)
+      const clampedRes = await worker.fetch(
+        new Request(`https://igor.workers.dev${path}?limit=500`, {
+          method: "GET",
+          headers: ownerHeaders,
+        }),
+        env,
+      );
+      expect(clampedRes.status).toBe(200);
+
+      // ?since=<first comment timestamp> -> returns comments #3 and #2 newest-first
+      const sinceRes = await worker.fetch(
+        new Request(
+          `https://igor.workers.dev${path}?since=${encodeURIComponent(createdTimestamps[0]!)}`,
+          { method: "GET", headers: ownerHeaders },
+        ),
+        env,
+      );
+      expect(sinceRes.status).toBe(200);
+      const sinceList = OwnerCommentsListResponseSchema.parse(await sinceRes.json());
+      expect(sinceList.comments.map((c) => c.id)).toEqual([createdIds[2], createdIds[1]]);
+      expect(sinceList.since).toBe(createdTimestamps[0]);
 
       // Invalid query params -> 400
       const badLimitRes = await worker.fetch(

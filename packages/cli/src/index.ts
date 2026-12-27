@@ -23,6 +23,8 @@ export * from "./llm.js";
 export * from "./digest.js";
 export * from "./read.js";
 export * from "./comment.js";
+export * from "./comments.js";
 export * from "./mentions.js";
+export * from "./check.js";
 export * from "./deploy.js";
 export * from "./cli.js";

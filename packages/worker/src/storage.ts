@@ -105,6 +105,38 @@ export async function listApprovedComments(
   return result.results.map(rowToComment);
 }
 
+/**
+ * List comments across all knowledge base slugs sorted newest-first,
+ * with optional `since` filter (`created_at > since`) and `limit`.
+ */
+export async function listOwnerComments(
+  db: D1Database,
+  options: { limit: number; since?: string },
+): Promise<Comment[]> {
+  const result = options.since
+    ? await db
+        .prepare(
+          `SELECT id, slug, author_pubkey, author_url, author_name, body, reply_to, created_at, signature, status
+           FROM comments
+           WHERE created_at > ?
+           ORDER BY created_at DESC, rowid DESC
+           LIMIT ?`,
+        )
+        .bind(options.since, options.limit)
+        .all<CommentRow>()
+    : await db
+        .prepare(
+          `SELECT id, slug, author_pubkey, author_url, author_name, body, reply_to, created_at, signature, status
+           FROM comments
+           ORDER BY created_at DESC, rowid DESC
+           LIMIT ?`,
+        )
+        .bind(options.limit)
+        .all<CommentRow>();
+
+  return result.results.map(rowToComment);
+}
+
 export type SaveCommentResult =
   | { ok: true }
   | { ok: false; reason: "replay_detected" };

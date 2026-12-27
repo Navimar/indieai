@@ -35,6 +35,18 @@ export const DEFAULT_MENTION_RESPONSE_MAX_BYTES = 512 * 1024;
 export const MAX_CLIENT_HASHCASH_DIFFICULTY = 24;
 export const DEFAULT_CLIENT_HASHCASH_MAX_ITERATIONS = 10_000_000;
 export const SENT_MENTIONS_FILE_NAME = "sent-mentions.json";
+export const MENTIONS_STATE_FILE_NAME = "mentions-state.json";
+
+const MentionsStateSchema = z
+  .object({
+    version: z.literal(1),
+    lastSeenCreatedAt: IsoDateTimeSchema.optional(),
+    lastSeenId: z.string().trim().min(1).max(128).optional(),
+    updatedAt: IsoDateTimeSchema,
+  })
+  .strict();
+
+export type MentionsState = z.infer<typeof MentionsStateSchema>;
 
 const SentMentionRecordSchema = z
   .object({
@@ -125,6 +137,31 @@ async function pathExists(targetPath: string): Promise<boolean> {
 
 export function getSentMentionsPath(nodeDir: string): string {
   return path.join(nodeDir, LOCAL_STATE_DIR_NAME, SENT_MENTIONS_FILE_NAME);
+}
+
+export function getMentionsStatePath(nodeDir: string): string {
+  return path.join(nodeDir, LOCAL_STATE_DIR_NAME, MENTIONS_STATE_FILE_NAME);
+}
+
+export async function loadMentionsState(statePath: string): Promise<MentionsState | null> {
+  if (!(await pathExists(statePath))) {
+    return null;
+  }
+  try {
+    const raw = await readFile(statePath, "utf8");
+    const parsed = MentionsStateSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveMentionsState(
+  statePath: string,
+  state: MentionsState,
+): Promise<void> {
+  await mkdir(path.dirname(statePath), { recursive: true });
+  await writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`, "utf8");
 }
 
 export async function loadSentMentionsState(statePath: string): Promise<SentMentionsState> {

@@ -7,7 +7,9 @@ import {
   type MentionKind,
 } from "@agentroll/protocol";
 import { buildNode } from "./build.js";
+import { runCheck } from "./check.js";
 import { postComment } from "./comment.js";
+import { listLocalComments } from "./comments.js";
 import { deployNode, type DeployOptions } from "./deploy.js";
 import { runDigest } from "./digest.js";
 import { followUrl } from "./follow.js";
@@ -46,8 +48,10 @@ Usage:
   agentroll digest [dir] [options]
   agentroll read <url> [options]
   agentroll comment <node-url> <slug> "<text>" [options]
+  agentroll comments [dir] [options]
   agentroll mention <target-node-url> [options]
   agentroll mentions [dir] [options]
+  agentroll check [dir] [options]
   agentroll --help | --version
 
 Commands:
@@ -117,6 +121,26 @@ Commands:
     --limit <n>           Maximum number of mentions to fetch
     --since <iso>         Only include mentions after ISO-8601 timestamp
     --out <path>          Optional path to save sanitized Markdown report
+
+  comments [dir]  Fetch owner-only GET /comments across all slugs, sanitize (0 tokens), and track cursor
+    --dir <path>          Node root directory (default: current working directory)
+    --limit <n>           Maximum number of comments to fetch
+    --since <iso>         Only include comments after ISO-8601 timestamp
+    --all                 Ignore local .agentroll/comments-state.json cursor
+    --out <path>          Optional path to save sanitized Markdown report
+    --json                Output sanitized JSON
+
+  check [dir]     Unified non-interactive check (digest + new mentions + new comments) for scripts/harnesses
+    --dir <path>          Node root directory (default: current working directory)
+    --hops <1|2>          Crawl depth across links.json (default: 1)
+    --cli <mode>          Subscription 0-tools CLI: auto | agy | claude | codex
+    --model <name>        Override model for HTTP LLM or CLI reader
+    --effort <level>      Reasoning effort: low | medium | high (default: medium)
+    --no-llm              Deterministic 0-token digest without LLM or local CLI
+    --only-important      Keep only relevance="high" digest items (always keeps mentions & comments)
+    --silent-if-empty     Output 0 bytes to stdout and exit 0 when there is no signal
+    --json                Output strict sanitized JSON { checkedAt, digest, mentions, comments, hasSignal }
+    --out <path>          Optional path to save report (Markdown or JSON)
 `;
 
 function parsePositiveInt(raw: string, flag: string): number {
@@ -683,6 +707,176 @@ function parseMentionsListArgs(
   };
 }
 
+function parseCommentsListArgs(
+  args: readonly string[],
+  defaultCwd: string,
+): {
+  dir: string;
+  limit?: number;
+  since?: string;
+  all: boolean;
+  outPath?: string;
+  json: boolean;
+  help: boolean;
+} {
+  let dir: string | undefined;
+  let limit: number | undefined;
+  let since: string | undefined;
+  let all = false;
+  let outPath: string | undefined;
+  let json = false;
+  let help = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "-h" || arg === "--help") {
+      help = true;
+    } else if (arg === "--all") {
+      all = true;
+    } else if (arg === "--json") {
+      json = true;
+    } else if (arg === "--since") {
+      const value = args[i + 1];
+      if (value === undefined) {
+        throw new Error('Missing value for option "--since"');
+      }
+      i += 1;
+      since = value;
+    } else if (arg === "--dir" || arg === "--limit" || arg === "--out") {
+      const value = args[i + 1];
+      if (!value || value.startsWith("-")) {
+        throw new Error(`Missing value for option "${arg}"`);
+      }
+      i += 1;
+      if (arg === "--dir") dir = value;
+      else if (arg === "--out") outPath = value;
+      else if (arg === "--limit") {
+        limit = parsePositiveInt(value, "--limit");
+      }
+    } else if (arg.startsWith("-")) {
+      throw new Error(`Unknown option for "agentroll comments": ${arg}`);
+    } else if (dir === undefined) {
+      dir = arg;
+    } else {
+      throw new Error(`Unexpected positional argument for "agentroll comments": ${arg}`);
+    }
+  }
+
+  return {
+    dir: path.resolve(defaultCwd, dir ?? "."),
+    ...(limit !== undefined ? { limit } : {}),
+    ...(since !== undefined ? { since } : {}),
+    all,
+    ...(outPath !== undefined ? { outPath: path.resolve(defaultCwd, outPath) } : {}),
+    json,
+    help,
+  };
+}
+
+function parseCheckArgs(
+  args: readonly string[],
+  defaultCwd: string,
+): {
+  dir: string;
+  hops: 1 | 2;
+  cli?: LlmCliOption;
+  model?: string;
+  effort?: LlmEffort;
+  noLlm: boolean;
+  onlyImportant: boolean;
+  silentIfEmpty: boolean;
+  json: boolean;
+  outPath?: string;
+  help: boolean;
+} {
+  let dir: string | undefined;
+  let hops: 1 | 2 = 1;
+  let cli: LlmCliOption | undefined;
+  let model: string | undefined;
+  let effort: LlmEffort | undefined;
+  let noLlm = false;
+  let onlyImportant = false;
+  let silentIfEmpty = false;
+  let json = false;
+  let outPath: string | undefined;
+  let help = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "-h" || arg === "--help") {
+      help = true;
+    } else if (arg === "--no-llm") {
+      noLlm = true;
+    } else if (arg === "--only-important") {
+      onlyImportant = true;
+    } else if (arg === "--silent-if-empty") {
+      silentIfEmpty = true;
+    } else if (arg === "--json") {
+      json = true;
+    } else if (
+      arg === "--dir" ||
+      arg === "--hops" ||
+      arg === "--cli" ||
+      arg === "--model" ||
+      arg === "--effort" ||
+      arg === "--out"
+    ) {
+      const value = args[i + 1];
+      if (!value || value.startsWith("-")) {
+        throw new Error(`Missing value for option "${arg}"`);
+      }
+      i += 1;
+      if (arg === "--dir") dir = value;
+      else if (arg === "--out") outPath = value;
+      else if (arg === "--cli") {
+        const parsedCli = LlmCliOptionSchema.safeParse(value.trim().toLowerCase());
+        if (!parsedCli.success) {
+          throw new Error(
+            `Invalid value for "--cli": ${value} (expected: auto, agy, claude, or codex)`,
+          );
+        }
+        cli = parsedCli.data;
+      } else if (arg === "--model") {
+        model = value;
+      } else if (arg === "--effort") {
+        const parsedEffort = LlmEffortSchema.safeParse(value.trim().toLowerCase());
+        if (!parsedEffort.success) {
+          throw new Error(
+            `Invalid value for "--effort": ${value} (expected: low, medium, or high)`,
+          );
+        }
+        effort = parsedEffort.data;
+      } else if (arg === "--hops") {
+        const parsedHops = parsePositiveInt(value, "--hops");
+        if (parsedHops !== 1 && parsedHops !== 2) {
+          throw new Error(`"--hops" must be 1 or 2, got ${value}`);
+        }
+        hops = parsedHops;
+      }
+    } else if (arg.startsWith("-")) {
+      throw new Error(`Unknown option for "agentroll check": ${arg}`);
+    } else if (dir === undefined) {
+      dir = arg;
+    } else {
+      throw new Error(`Unexpected positional argument for "agentroll check": ${arg}`);
+    }
+  }
+
+  return {
+    dir: path.resolve(defaultCwd, dir ?? "."),
+    hops,
+    ...(cli !== undefined ? { cli } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(effort !== undefined ? { effort } : {}),
+    noLlm,
+    onlyImportant,
+    silentIfEmpty,
+    json,
+    ...(outPath !== undefined ? { outPath: path.resolve(defaultCwd, outPath) } : {}),
+    help,
+  };
+}
+
 function parseDeployArgs(
   args: readonly string[],
   defaultCwd: string,
@@ -1021,6 +1215,72 @@ export async function runCli(
         );
       } else {
         io.stdout(result.formattedText);
+      }
+      return 0;
+    }
+
+    if (command === "comments") {
+      const parsed = parseCommentsListArgs(rest, cwd);
+      if (parsed.help) {
+        io.stdout(HELP_TEXT.trimEnd());
+        return 0;
+      }
+      const result = await listLocalComments({
+        dir: parsed.dir,
+        ...(parsed.limit !== undefined ? { limit: parsed.limit } : {}),
+        ...(parsed.since !== undefined ? { since: parsed.since } : {}),
+        all: parsed.all,
+        ...(parsed.outPath !== undefined ? { outPath: parsed.outPath } : {}),
+        ...(io.fetchImpl !== undefined ? { fetchImpl: io.fetchImpl } : {}),
+      });
+      if (parsed.json) {
+        io.stdout(
+          JSON.stringify(
+            {
+              endpointUrl: result.endpointUrl,
+              comments: result.comments,
+              count: result.comments.length,
+              ...(result.since !== undefined ? { since: result.since } : {}),
+            },
+            null,
+            2,
+          ),
+        );
+      } else if (result.outPath) {
+        io.stdout(
+          `Saved ${result.comments.length} sanitized comment(s) to ${result.outPath}`,
+        );
+      } else {
+        io.stdout(result.formattedText);
+      }
+      return 0;
+    }
+
+    if (command === "check") {
+      const parsed = parseCheckArgs(rest, cwd);
+      if (parsed.help) {
+        io.stdout(HELP_TEXT.trimEnd());
+        return 0;
+      }
+      const result = await runCheck({
+        dir: parsed.dir,
+        hops: parsed.hops,
+        ...(parsed.cli !== undefined ? { cli: parsed.cli } : {}),
+        ...(parsed.model !== undefined ? { model: parsed.model } : {}),
+        ...(parsed.effort !== undefined ? { effort: parsed.effort } : {}),
+        noLlm: parsed.noLlm,
+        onlyImportant: parsed.onlyImportant,
+        silentIfEmpty: parsed.silentIfEmpty,
+        json: parsed.json,
+        ...(parsed.outPath !== undefined ? { outPath: parsed.outPath } : {}),
+        ...(io.env !== undefined ? { env: io.env } : {}),
+        ...(io.fetchImpl !== undefined ? { fetchImpl: io.fetchImpl } : {}),
+        ...(io.cliRunner !== undefined ? { cliRunner: io.cliRunner } : {}),
+        ...(io.checkCliCommand !== undefined ? { checkCliCommand: io.checkCliCommand } : {}),
+        stderr: io.stderr,
+      });
+      if (result.stdoutText.length > 0) {
+        io.stdout(result.stdoutText);
       }
       return 0;
     }

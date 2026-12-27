@@ -51,6 +51,17 @@ export const CommentsListResponseSchema = z
   .strict();
 
 /**
+ * Response body for owner-only `GET /comments`.
+ */
+export const OwnerCommentsListResponseSchema = z
+  .object({
+    comments: z.array(CommentSchema),
+    total: z.number().int().nonnegative().optional(),
+    since: IsoDateTimeSchema.optional(),
+  })
+  .strict();
+
+/**
  * Response body for `POST /kb/<slug>/comments`.
  */
 export const CreateCommentResponseSchema = z
@@ -64,4 +75,5 @@ export type CommentStatus = z.infer<typeof CommentStatusSchema>;
 export type Comment = z.infer<typeof CommentSchema>;
 export type CreateCommentRequest = z.infer<typeof CreateCommentRequestSchema>;
 export type CommentsListResponse = z.infer<typeof CommentsListResponseSchema>;
+export type OwnerCommentsListResponse = z.infer<typeof OwnerCommentsListResponseSchema>;
 export type CreateCommentResponse = z.infer<typeof CreateCommentResponseSchema>;

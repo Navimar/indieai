@@ -19,6 +19,7 @@ import {
   MentionKindSchema,
   MentionSchema,
   MentionsListResponseSchema,
+  OwnerCommentsListResponseSchema,
   PROTOCOL_VERSION,
   TrustedHop1Schema,
   parseChangelogJsonl,
@@ -417,6 +418,42 @@ describe("Comments schemas (GET/POST /kb/<slug>/comments)", () => {
         comment,
       }).ok,
     ).toBe(true);
+
+    const ownerListMinimal = OwnerCommentsListResponseSchema.parse({
+      comments: [comment],
+    });
+    expect(ownerListMinimal.comments).toHaveLength(1);
+    expect(ownerListMinimal.total).toBeUndefined();
+    expect(ownerListMinimal.since).toBeUndefined();
+
+    const ownerListFull = OwnerCommentsListResponseSchema.parse({
+      comments: [comment],
+      total: 1,
+      since: "2026-12-05T00:00:00Z",
+    });
+    expect(ownerListFull.total).toBe(1);
+    expect(ownerListFull.since).toBe("2026-12-05T00:00:00Z");
+
+    expect(
+      OwnerCommentsListResponseSchema.safeParse({
+        comments: [],
+        total: -1,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      OwnerCommentsListResponseSchema.safeParse({
+        comments: [],
+        since: "not-a-timestamp",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      OwnerCommentsListResponseSchema.safeParse({
+        comments: [],
+        extra: true,
+      }).success,
+    ).toBe(false);
   });
 
   it("rejects empty comment body or invalid signature", () => {

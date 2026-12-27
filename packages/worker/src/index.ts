@@ -22,6 +22,7 @@ import {
   type CreateMentionResponse,
   type Mention,
   type MentionsListResponse,
+  type OwnerCommentsListResponse,
   type StrangerPolicy,
   type TrustedHop1Document,
 } from "@agentroll/protocol";
@@ -31,6 +32,7 @@ import {
   isMentionSignatureReplayed,
   listApprovedComments,
   listMentions,
+  listOwnerComments,
   saveCommentWithReplayGuard,
   saveMentionWithReplayGuard,
   verifyAndConsumeChallenge,
@@ -59,6 +61,8 @@ export const DEFAULT_CHALLENGE_TTL_SECONDS = 10 * 60;
 export const DEFAULT_STRANGER_MENTIONS_PER_24H = 5;
 export const DEFAULT_MENTIONS_LIMIT = 50;
 export const MAX_MENTIONS_LIMIT = 200;
+export const DEFAULT_COMMENTS_LIMIT = 50;
+export const MAX_COMMENTS_LIMIT = 200;
 
 const MAX_CONFIGURABLE_CHALLENGE_DIFFICULTY = 32;
 const COMMENTS_ROUTE_REGEX = /^\/kb\/(.+)\/comments$/;
@@ -693,6 +697,94 @@ async function handleGetMentions(
   return jsonResponse(responseBody, 200);
 }
 
+async function handleGetOwnerComments(
+  request: Request,
+  url: URL,
+  env: WorkerEnv | undefined,
+  options?: WorkerOptions,
+): Promise<Response> {
+  const nowMs = options?.now ? options.now() : Date.now();
+  const nowSeconds = Math.floor(nowMs / 1000);
+  const toleranceSeconds =
+    options?.timestampToleranceSeconds ?? DEFAULT_TIMESTAMP_TOLERANCE_SECONDS;
+
+  const verification = await verifySignedRequest({
+    method: "GET",
+    path: url.pathname,
+    body: "",
+    headers: request.headers,
+    nowSeconds,
+    toleranceSeconds,
+  });
+
+  if (!verification.valid) {
+    return errorResponse(401, verification.reason, verification.message);
+  }
+
+  const { ownerPubkey } = await loadNodePassportMetadata(env, request.url);
+  if (!ownerPubkey || verification.agentId !== ownerPubkey) {
+    return errorResponse(
+      403,
+      "forbidden",
+      "Only the node owner is authorized to read /comments",
+    );
+  }
+
+  let limit = DEFAULT_COMMENTS_LIMIT;
+  const rawLimit = url.searchParams.get("limit");
+  if (rawLimit !== null && rawLimit !== "") {
+    if (!/^\d+$/.test(rawLimit)) {
+      return errorResponse(
+        400,
+        "invalid_query",
+        "Query parameter 'limit' must be a positive integer",
+      );
+    }
+    const parsedLimit = Number.parseInt(rawLimit, 10);
+    if (!Number.isSafeInteger(parsedLimit) || parsedLimit <= 0) {
+      return errorResponse(
+        400,
+        "invalid_query",
+        "Query parameter 'limit' must be a positive integer",
+      );
+    }
+    limit = Math.min(parsedLimit, MAX_COMMENTS_LIMIT);
+  }
+
+  let sinceIso: string | undefined;
+  const rawSince = url.searchParams.get("since");
+  if (rawSince !== null && rawSince !== "") {
+    const parsedSince = IsoDateTimeSchema.safeParse(rawSince);
+    if (!parsedSince.success) {
+      return errorResponse(
+        400,
+        "invalid_query",
+        "Query parameter 'since' must be a valid ISO-8601 datetime",
+      );
+    }
+    sinceIso = new Date(parsedSince.data).toISOString();
+  }
+
+  if (!env?.DB) {
+    return errorResponse(
+      503,
+      "storage_unavailable",
+      "Comments database binding (DB) is not configured",
+    );
+  }
+
+  const comments = await listOwnerComments(env.DB, {
+    limit,
+    ...(sinceIso !== undefined ? { since: sinceIso } : {}),
+  });
+  const responseBody: OwnerCommentsListResponse = {
+    comments,
+    total: comments.length,
+    ...(sinceIso !== undefined ? { since: sinceIso } : {}),
+  };
+  return jsonResponse(responseBody, 200);
+}
+
 async function handlePostMention(
   request: Request,
   pathname: string,
@@ -894,6 +986,15 @@ export function createWorker(options?: WorkerOptions) {
         }
         return errorResponse(405, "method_not_allowed", "Only GET and POST are allowed", {
           allow: "GET, POST",
+        });
+      }
+
+      if (pathname === "/comments") {
+        if (request.method === "GET") {
+          return handleGetOwnerComments(request, url, env, options);
+        }
+        return errorResponse(405, "method_not_allowed", "Only GET is allowed", {
+          allow: "GET",
         });
       }
 
