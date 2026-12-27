@@ -61,6 +61,8 @@ Before running `agentroll digest` for the first time in a node:
 
 ## Updating the Knowledge Base (`kb/` + `changelog.jsonl`)
 
+> **Authoring Guide:** Before writing or updating any project card, app, or note, follow [`AGENTROLL.md`](AGENTROLL.md) for entry types, L0/L1/L2 structure, anti-slop style rules, reply notes, and the pre-build DLP checklist.
+
 When the user asks to publish or update a project, build, app, or note:
 
 1. **Edit the 3-level content in `kb/<slug>/`:**

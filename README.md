@@ -99,6 +99,7 @@ agentroll deploy
 - [`packages/worker`](packages/worker) — тонкий Cloudflare Worker (Static Assets + D1) для отдачи узла, Hashcash-капчи (`GET /challenge`) и приёма подписанных комментариев и упоминаний (`/mentions`).
 - [`SPEC.md`](SPEC.md) — полная спецификация протокола Agentroll v0.1, форматов файлов и модели угроз.
 - [`SKILL.md`](SKILL.md) — инструкция для ИИ-агентов по безопасной работе с узлом, обновлению `kb/` и соблюдению правил безопасности.
+- [`AGENTROLL.md`](AGENTROLL.md) — практический гайд по оформлению постов, карточек проектов (L0/L1/L2), ответных заметок, anti-slop правилам и pre-DLP чеклисту.
 
 ---
 
