@@ -6,6 +6,7 @@ import {
   type LinkRelation,
   type MentionKind,
 } from "@agentroll/protocol";
+import { runAudit } from "./audit.js";
 import { buildNode } from "./build.js";
 import { runCheck } from "./check.js";
 import { postComment } from "./comment.js";
@@ -43,6 +44,7 @@ const HELP_TEXT = `agentroll — Personal Agent Site Kit CLI (protocol v${PROTOC
 Usage:
   agentroll init [dir] [options]
   agentroll build [dir] [options]
+  agentroll audit [dir] [options]
   agentroll deploy [dir] [options]
   agentroll follow <url> [options]
   agentroll digest [dir] [options]
@@ -68,12 +70,25 @@ Commands:
     --out <path>          Output directory (default: <dir>/dist)
     --timestamp <iso>     Override deterministic build timestamp (ISO-8601)
 
+  audit [dir]     Pre-publish audit: build + DLP/denylist, diff from deployedCommit, optional 0-tools LLM audit
+    --dir <path>          Node root directory (default: current working directory)
+    --base <git-ref>      Base git ref (default: deployedCommit in deploy-state.json, fallback HEAD~1, or all files)
+    --threshold <lines>   Diff line threshold to auto-run 0-tools LLM audit (default: 80)
+    --llm                 Force isolated 0-tools LLM audit even for small diffs
+    --no-llm              Deterministic 0-token audit only (skip LLM)
+    --cli <mode>          Subscription 0-tools CLI: auto | agy | claude | codex (env: AGENTROLL_LLM_CLI)
+    --model <name>        Override model for HTTP LLM or CLI reader (env: AGENTROLL_LLM_MODEL)
+    --effort <level>      Reasoning effort: low | medium | high (default: medium, env: AGENTROLL_LLM_EFFORT)
+    --json                Output structured JSON report
+    --out <path>          Optional path to save audit report (Markdown card or JSON)
+
   deploy [dir]    Build (or verify fresh dist/), show DLP & diff summary, confirm, and run wrangler deploy
     --dir <path>          Node root directory (default: current working directory)
     --out <path>          Output directory (default: <dir>/dist)
     --wrangler-config <p> Path to wrangler.toml (auto-detected if omitted)
     --skip-build          Reuse existing fresh dist/ (still runs DLP scan)
     --dry-run             Show deploy preview summary without running wrangler
+    --yes                 Skip interactive [y/N] confirmation (still enforces DLP/denylist; skips auto follow mentions)
 
   follow <url>    Fetch /.well-known/agent.json (or save as web) and update links.json
     --dir <path>          Node root directory (default: current working directory)
@@ -150,6 +165,17 @@ function parsePositiveInt(raw: string, flag: string): number {
   const value = Number.parseInt(raw, 10);
   if (!Number.isSafeInteger(value) || value < 1) {
     throw new Error(`Value for "${flag}" must be a positive integer, got ${raw}`);
+  }
+  return value;
+}
+
+function parseNonNegativeInt(raw: string, flag: string): number {
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`Invalid integer for "${flag}": ${raw}`);
+  }
+  const value = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`Value for "${flag}" must be a non-negative integer, got ${raw}`);
   }
   return value;
 }
@@ -877,6 +903,105 @@ function parseCheckArgs(
   };
 }
 
+function parseAuditArgs(
+  args: readonly string[],
+  defaultCwd: string,
+): {
+  dir: string;
+  base?: string;
+  threshold?: number;
+  llm: boolean;
+  noLlm: boolean;
+  cli?: LlmCliOption;
+  model?: string;
+  effort?: LlmEffort;
+  json: boolean;
+  outPath?: string;
+  help: boolean;
+} {
+  let dir: string | undefined;
+  let base: string | undefined;
+  let threshold: number | undefined;
+  let llm = false;
+  let noLlm = false;
+  let cli: LlmCliOption | undefined;
+  let model: string | undefined;
+  let effort: LlmEffort | undefined;
+  let json = false;
+  let outPath: string | undefined;
+  let help = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "-h" || arg === "--help") {
+      help = true;
+    } else if (arg === "--llm") {
+      llm = true;
+    } else if (arg === "--no-llm") {
+      noLlm = true;
+    } else if (arg === "--json") {
+      json = true;
+    } else if (
+      arg === "--dir" ||
+      arg === "--base" ||
+      arg === "--threshold" ||
+      arg === "--cli" ||
+      arg === "--model" ||
+      arg === "--effort" ||
+      arg === "--out"
+    ) {
+      const value = args[i + 1];
+      if (!value || value.startsWith("-")) {
+        throw new Error(`Missing value for option "${arg}"`);
+      }
+      i += 1;
+      if (arg === "--dir") dir = value;
+      else if (arg === "--base") base = value;
+      else if (arg === "--threshold") threshold = parseNonNegativeInt(value, "--threshold");
+      else if (arg === "--out") outPath = value;
+      else if (arg === "--cli") {
+        const parsedCli = LlmCliOptionSchema.safeParse(value.trim().toLowerCase());
+        if (!parsedCli.success) {
+          throw new Error(
+            `Invalid value for "--cli": ${value} (expected: auto, agy, claude, or codex)`,
+          );
+        }
+        cli = parsedCli.data;
+      } else if (arg === "--model") {
+        model = value;
+      } else if (arg === "--effort") {
+        const parsedEffort = LlmEffortSchema.safeParse(value.trim().toLowerCase());
+        if (!parsedEffort.success) {
+          throw new Error(
+            `Invalid value for "--effort": ${value} (expected: low, medium, or high)`,
+          );
+        }
+        effort = parsedEffort.data;
+      }
+    } else if (arg.startsWith("-")) {
+      throw new Error(`Unknown option for "agentroll audit": ${arg}`);
+    } else if (dir === undefined) {
+      dir = arg;
+    } else {
+      throw new Error(`Unexpected positional argument for "agentroll audit": ${arg}`);
+    }
+  }
+
+  return {
+    dir: path.resolve(defaultCwd, dir ?? "."),
+    ...(base !== undefined ? { base } : {}),
+    ...(threshold !== undefined ? { threshold } : {}),
+    llm,
+    noLlm,
+    ...(cli !== undefined ? { cli } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(effort !== undefined ? { effort } : {}),
+    json,
+    ...(outPath !== undefined ? { outPath: path.resolve(defaultCwd, outPath) } : {}),
+    help,
+  };
+}
+
 function parseDeployArgs(
   args: readonly string[],
   defaultCwd: string,
@@ -886,6 +1011,7 @@ function parseDeployArgs(
   wranglerConfig?: string;
   skipBuild: boolean;
   dryRun: boolean;
+  yes: boolean;
   help: boolean;
 } {
   let dir: string | undefined;
@@ -893,6 +1019,7 @@ function parseDeployArgs(
   let wranglerConfig: string | undefined;
   let skipBuild = false;
   let dryRun = false;
+  let yes = false;
   let help = false;
 
   for (let i = 0; i < args.length; i += 1) {
@@ -903,6 +1030,8 @@ function parseDeployArgs(
       skipBuild = true;
     } else if (arg === "--dry-run") {
       dryRun = true;
+    } else if (arg === "--yes" || arg === "-y") {
+      yes = true;
     } else if (arg === "--dir" || arg === "--out" || arg === "--wrangler-config") {
       const value = args[i + 1];
       if (!value || value.startsWith("-")) {
@@ -929,6 +1058,7 @@ function parseDeployArgs(
       : {}),
     skipBuild,
     dryRun,
+    yes,
     help,
   };
 }
@@ -1285,6 +1415,37 @@ export async function runCli(
       return 0;
     }
 
+    if (command === "audit") {
+      const parsed = parseAuditArgs(rest, cwd);
+      if (parsed.help) {
+        io.stdout(HELP_TEXT.trimEnd());
+        return 0;
+      }
+      const result = await runAudit({
+        dir: parsed.dir,
+        ...(parsed.base !== undefined ? { base: parsed.base } : {}),
+        ...(parsed.threshold !== undefined ? { threshold: parsed.threshold } : {}),
+        llm: parsed.llm,
+        noLlm: parsed.noLlm,
+        ...(parsed.cli !== undefined ? { cli: parsed.cli } : {}),
+        ...(parsed.model !== undefined ? { model: parsed.model } : {}),
+        ...(parsed.effort !== undefined ? { effort: parsed.effort } : {}),
+        json: parsed.json,
+        ...(parsed.outPath !== undefined ? { outPath: parsed.outPath } : {}),
+        ...(io.env !== undefined ? { env: io.env } : {}),
+        ...(io.fetchImpl !== undefined ? { fetchImpl: io.fetchImpl } : {}),
+        ...(io.cliRunner !== undefined ? { cliRunner: io.cliRunner } : {}),
+        ...(io.checkCliCommand !== undefined ? { checkCliCommand: io.checkCliCommand } : {}),
+        stderr: io.stderr,
+      });
+      if (parsed.json) {
+        io.stdout(JSON.stringify(result.report, null, 2));
+      } else {
+        io.stdout(result.formattedCard);
+      }
+      return result.report.dlpPassed ? 0 : 1;
+    }
+
     if (command === "deploy") {
       const parsed = parseDeployArgs(rest, cwd);
       if (parsed.help) {
@@ -1297,6 +1458,7 @@ export async function runCli(
         ...(parsed.wranglerConfig !== undefined ? { wranglerConfig: parsed.wranglerConfig } : {}),
         skipBuild: parsed.skipBuild,
         dryRun: parsed.dryRun,
+        yes: parsed.yes,
         stdout: io.stdout,
         ...(io.confirmDeploy !== undefined ? { confirm: io.confirmDeploy } : {}),
         ...(io.confirmMentions !== undefined ? { confirmMentions: io.confirmMentions } : {}),

@@ -1,8 +1,9 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { access, mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
+import { promisify } from "node:util";
 import {
   AgentConfigSchema,
   ChangesSchema,
@@ -21,12 +22,15 @@ import {
   type PendingMentionTarget,
 } from "./mentions.js";
 
+const execFileAsync = promisify(execFile);
+
 export const DEPLOY_STATE_FILE_NAME = "deploy-state.json";
 
-const DeployStateSchema = z
+export const DeployStateSchema = z
   .object({
     version: z.literal(1),
     deployedAt: z.string(),
+    deployedCommit: z.string().min(1).optional(),
     fileHashes: z.record(z.string(), z.string()),
     changeIds: z.array(z.string()),
   })
@@ -67,6 +71,8 @@ export interface DeployOptions {
   wranglerConfig?: string;
   skipBuild?: boolean;
   dryRun?: boolean;
+  /** Skip interactive [y/N] confirmation prompt (still enforces build + DLP + denylist; does not auto-send mentions). */
+  yes?: boolean;
   now?: Date;
   /** Optional confirmation hook (defaults to interactive stdin prompt; non-TTY aborts safely). */
   confirm?: (summary: DeploySummary, formattedSummary: string) => Promise<boolean>;
@@ -92,6 +98,7 @@ export interface DeployResult {
   aborted: boolean;
   dryRun: boolean;
   statePath: string;
+  deployedCommit?: string;
   buildResult?: BuildNodeResult;
   pendingMentionTargets?: PendingMentionTarget[];
   mentionsSent?: string[];
@@ -140,7 +147,7 @@ export function getDeployStatePath(nodeDir: string): string {
   return path.join(nodeDir, LOCAL_STATE_DIR_NAME, DEPLOY_STATE_FILE_NAME);
 }
 
-async function loadDeployState(statePath: string): Promise<DeployState | null> {
+export async function loadDeployState(statePath: string): Promise<DeployState | null> {
   if (!(await pathExists(statePath))) {
     return null;
   }
@@ -150,6 +157,19 @@ async function loadDeployState(statePath: string): Promise<DeployState | null> {
     return parsed.success ? parsed.data : null;
   } catch {
     return null;
+  }
+}
+
+export async function resolveGitHeadCommit(dir: string): Promise<string | undefined> {
+  try {
+    const { stdout } = await execFileAsync("git", ["rev-parse", "HEAD"], {
+      cwd: dir,
+      timeout: 5_000,
+    });
+    const commit = stdout.trim();
+    return commit.length > 0 ? commit : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -513,8 +533,13 @@ export async function deployNode(options: DeployOptions): Promise<DeployResult> 
     };
   }
 
-  const confirmFn = options.confirm ?? (() => promptInteractiveConfirm());
-  const approved = await confirmFn(summary, formattedSummary);
+  let approved: boolean;
+  if (options.yes) {
+    approved = true;
+  } else {
+    const confirmFn = options.confirm ?? (() => promptInteractiveConfirm());
+    approved = await confirmFn(summary, formattedSummary);
+  }
 
   if (!approved) {
     return {
@@ -541,9 +566,12 @@ export async function deployNode(options: DeployOptions): Promise<DeployResult> 
     ...(wranglerConfigPath !== undefined ? { wranglerConfigPath } : {}),
   });
 
+  const deployedCommit = await resolveGitHeadCommit(dir);
+
   await saveDeployState(statePath, {
     version: 1,
     deployedAt: now.toISOString(),
+    ...(deployedCommit !== undefined ? { deployedCommit } : {}),
     fileHashes: nextHashes,
     changeIds: nextChanges.map((c) => c.id),
   });
@@ -560,10 +588,15 @@ export async function deployNode(options: DeployOptions): Promise<DeployResult> 
     ];
     options.stdout?.(targetLines.join("\n"));
 
-    const confirmMentionsFn =
-      options.confirmMentions ??
-      ((targets) => promptInteractiveMentionsConfirm(targets.length));
-    const approvedMentions = await confirmMentionsFn(pendingMentionTargets);
+    let approvedMentions = false;
+    if (options.yes && !options.confirmMentions) {
+      approvedMentions = false;
+    } else {
+      const confirmMentionsFn =
+        options.confirmMentions ??
+        ((targets) => promptInteractiveMentionsConfirm(targets.length));
+      approvedMentions = await confirmMentionsFn(pendingMentionTargets);
+    }
 
     if (approvedMentions) {
       const sentMentionsPath = getSentMentionsPath(dir);
@@ -609,6 +642,7 @@ export async function deployNode(options: DeployOptions): Promise<DeployResult> 
     aborted: false,
     dryRun: false,
     statePath,
+    ...(deployedCommit !== undefined ? { deployedCommit } : {}),
     ...(buildResult !== undefined ? { buildResult } : {}),
     ...(pendingMentionTargets.length > 0 ? { pendingMentionTargets } : {}),
     ...(mentionsSent.length > 0 ? { mentionsSent } : {}),
