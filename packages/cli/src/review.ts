@@ -178,6 +178,14 @@ export interface DiffMarkdownBlock {
   block: MarkdownBlock;
 }
 
+export interface PairedDiffMarkdownBlock {
+  status: "unchanged" | "added" | "removed" | "modified";
+  block: MarkdownBlock;
+  previousBlock?: MarkdownBlock;
+}
+
+export const WORD_DIFF_SIMILARITY_THRESHOLD = 0.35;
+
 export interface ReviewChapterModel {
   file: string;
   relName: string;
@@ -750,6 +758,315 @@ export function renderMarkdownBlock(block: MarkdownBlock): string {
   }
 }
 
+function pluralizeRu(n: number, one: string, few: string, many: string): string {
+  const abs = Math.abs(n) % 100;
+  const last = abs % 10;
+  if (abs > 10 && abs < 20) return many;
+  if (last === 1) return one;
+  if (last >= 2 && last <= 4) return few;
+  return many;
+}
+
+function tokenizeWordsForSimilarity(text: string): string[] {
+  const matches = text.toLowerCase().match(/[\p{L}\p{N}_-]+/gu);
+  return matches ?? [];
+}
+
+export function computeTokenSimilarity(a: string, b: string): number {
+  const aTokens = tokenizeWordsForSimilarity(a);
+  const bTokens = tokenizeWordsForSimilarity(b);
+  if (aTokens.length === 0 && bTokens.length === 0) return 1;
+  if (aTokens.length === 0 || bTokens.length === 0) return 0;
+
+  const counts = new Map<string, number>();
+  for (const tok of aTokens) {
+    counts.set(tok, (counts.get(tok) ?? 0) + 1);
+  }
+  let intersection = 0;
+  for (const tok of bTokens) {
+    const c = counts.get(tok) ?? 0;
+    if (c > 0) {
+      intersection += 1;
+      counts.set(tok, c - 1);
+    }
+  }
+  return (2 * intersection) / (aTokens.length + bTokens.length);
+}
+
+function tokenizeForWordDiff(text: string): string[] {
+  const re = /`[^`\n]+`|\[[^\]]+\]\([^)\s]+\)|[\p{L}\p{N}_-]+|\s+|[^\s\p{L}\p{N}_-]/gu;
+  return text.match(re) ?? [];
+}
+
+function renderInlineChunkWithBreaks(raw: string): string {
+  return renderReviewInlineMarkdown(raw).replace(/\n/g, "<br />");
+}
+
+export function renderWordLevelDiffHtml(oldText: string, newText: string): string {
+  const normOld = oldText.replace(/\r\n/g, "\n");
+  const normNew = newText.replace(/\r\n/g, "\n");
+  if (normOld === normNew) {
+    return renderInlineChunkWithBreaks(normNew);
+  }
+
+  const aTokens = tokenizeForWordDiff(normOld);
+  const bTokens = tokenizeForWordDiff(normNew);
+
+  type WordOp = { kind: "equal" | "del" | "ins"; text: string };
+  const ops: WordOp[] = [];
+  const pushOp = (kind: WordOp["kind"], text: string): void => {
+    if (text.length === 0) return;
+    const prev = ops[ops.length - 1];
+    if (prev && prev.kind === kind) {
+      prev.text += text;
+    } else {
+      ops.push({ kind, text });
+    }
+  };
+
+  let prefix = 0;
+  while (
+    prefix < aTokens.length &&
+    prefix < bTokens.length &&
+    aTokens[prefix] === bTokens[prefix]
+  ) {
+    pushOp("equal", aTokens[prefix]!);
+    prefix += 1;
+  }
+
+  let suffix = 0;
+  while (
+    suffix < aTokens.length - prefix &&
+    suffix < bTokens.length - prefix &&
+    aTokens[aTokens.length - 1 - suffix] === bTokens[bTokens.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+
+  const aMid = aTokens.slice(prefix, aTokens.length - suffix);
+  const bMid = bTokens.slice(prefix, bTokens.length - suffix);
+  const m = aMid.length;
+  const n = bMid.length;
+
+  if (m === 0) {
+    pushOp("ins", bMid.join(""));
+  } else if (n === 0) {
+    pushOp("del", aMid.join(""));
+  } else if (m * n <= 200_000) {
+    const dp = new Uint32Array((m + 1) * (n + 1));
+    const width = n + 1;
+    for (let i = m - 1; i >= 0; i -= 1) {
+      const rowOffset = i * width;
+      const nextRowOffset = (i + 1) * width;
+      for (let j = n - 1; j >= 0; j -= 1) {
+        if (aMid[i] === bMid[j]) {
+          dp[rowOffset + j] = dp[nextRowOffset + j + 1]! + 1;
+        } else {
+          const down = dp[nextRowOffset + j]!;
+          const right = dp[rowOffset + j + 1]!;
+          dp[rowOffset + j] = down >= right ? down : right;
+        }
+      }
+    }
+
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (aMid[i] === bMid[j]) {
+        pushOp("equal", bMid[j]!);
+        i += 1;
+        j += 1;
+      } else if (dp[(i + 1) * width + j]! >= dp[i * width + j + 1]!) {
+        pushOp("del", aMid[i]!);
+        i += 1;
+      } else {
+        pushOp("ins", bMid[j]!);
+        j += 1;
+      }
+    }
+    while (i < m) {
+      pushOp("del", aMid[i]!);
+      i += 1;
+    }
+    while (j < n) {
+      pushOp("ins", bMid[j]!);
+      j += 1;
+    }
+  } else {
+    pushOp("del", aMid.join(""));
+    pushOp("ins", bMid.join(""));
+  }
+
+  for (let k = bTokens.length - suffix; k < bTokens.length; k += 1) {
+    pushOp("equal", bTokens[k]!);
+  }
+
+  return ops
+    .map((op) => {
+      const rendered = renderInlineChunkWithBreaks(op.text);
+      if (op.kind === "del") return `<del class="wd-del">${rendered}</del>`;
+      if (op.kind === "ins") return `<ins class="wd-ins">${rendered}</ins>`;
+      return rendered;
+    })
+    .join("");
+}
+
+function isInlineDiffableBlockKind(kind: MarkdownBlockKind): boolean {
+  return (
+    kind === "paragraph" ||
+    kind === "list-item" ||
+    kind === "heading" ||
+    kind === "blockquote"
+  );
+}
+
+function extractBlockInlineText(block: MarkdownBlock): string {
+  switch (block.kind) {
+    case "heading":
+      return block.raw.replace(/^#{1,6}\s+/, "").replace(/\s*#+$/, "");
+    case "blockquote":
+      return block.raw
+        .split("\n")
+        .map((line) => line.replace(/^\s*>\s?/, ""))
+        .join("\n");
+    case "list-item": {
+      const lines = block.raw.split("\n");
+      const firstLine = (lines[0] ?? "").replace(/^\s*(?:[-*+]|\d+\.)\s+/, "");
+      const rest = lines.slice(1).map((l) => l.replace(/^\s{2,4}/, ""));
+      return [firstLine, ...rest].join("\n");
+    }
+    case "paragraph":
+    default:
+      return block.raw;
+  }
+}
+
+export function pairModifiedMarkdownBlocks(
+  diffBlocks: readonly DiffMarkdownBlock[],
+  similarityThreshold = WORD_DIFF_SIMILARITY_THRESHOLD,
+): PairedDiffMarkdownBlock[] {
+  const result: PairedDiffMarkdownBlock[] = [];
+  let idx = 0;
+
+  while (idx < diffBlocks.length) {
+    const cur = diffBlocks[idx]!;
+    if (cur.status === "unchanged") {
+      result.push({ status: "unchanged", block: cur.block });
+      idx += 1;
+      continue;
+    }
+
+    // Collect contiguous hunk of added/removed blocks
+    const removed: MarkdownBlock[] = [];
+    const added: MarkdownBlock[] = [];
+    while (idx < diffBlocks.length && diffBlocks[idx]!.status !== "unchanged") {
+      const item = diffBlocks[idx]!;
+      if (item.status === "removed") removed.push(item.block);
+      else added.push(item.block);
+      idx += 1;
+    }
+
+    if (removed.length === 0) {
+      for (const b of added) result.push({ status: "added", block: b });
+      continue;
+    }
+    if (added.length === 0) {
+      for (const b of removed) result.push({ status: "removed", block: b });
+      continue;
+    }
+
+    // Score candidate pairs of compatible inline-diffable blocks
+    const candidates: { rIdx: number; aIdx: number; score: number }[] = [];
+    for (let r = 0; r < removed.length; r += 1) {
+      const rb = removed[r]!;
+      if (!isInlineDiffableBlockKind(rb.kind)) continue;
+      const rText = extractBlockInlineText(rb);
+      for (let a = 0; a < added.length; a += 1) {
+        const ab = added[a]!;
+        if (ab.kind !== rb.kind) continue;
+        const aText = extractBlockInlineText(ab);
+        const score = computeTokenSimilarity(rText, aText);
+        if (score >= similarityThreshold) {
+          candidates.push({ rIdx: r, aIdx: a, score });
+        }
+      }
+    }
+
+    candidates.sort((x, y) => {
+      if (y.score !== x.score) return y.score - x.score;
+      if (x.rIdx !== y.rIdx) return x.rIdx - y.rIdx;
+      return x.aIdx - y.aIdx;
+    });
+
+    const usedRemoved = new Set<number>();
+    const pairedAddedToRemoved = new Map<number, number>();
+    for (const c of candidates) {
+      if (usedRemoved.has(c.rIdx) || pairedAddedToRemoved.has(c.aIdx)) continue;
+      usedRemoved.add(c.rIdx);
+      pairedAddedToRemoved.set(c.aIdx, c.rIdx);
+    }
+
+    // Emit unpaired removed blocks first, then added/modified blocks in current order
+    for (let r = 0; r < removed.length; r += 1) {
+      if (!usedRemoved.has(r)) {
+        result.push({ status: "removed", block: removed[r]! });
+      }
+    }
+    for (let a = 0; a < added.length; a += 1) {
+      const rIdx = pairedAddedToRemoved.get(a);
+      if (rIdx !== undefined) {
+        result.push({
+          status: "modified",
+          block: added[a]!,
+          previousBlock: removed[rIdx]!,
+        });
+      } else {
+        result.push({ status: "added", block: added[a]! });
+      }
+    }
+  }
+
+  return result;
+}
+
+function renderModifiedMarkdownBlock(previousBlock: MarkdownBlock, currentBlock: MarkdownBlock): string {
+  const prevText = extractBlockInlineText(previousBlock);
+  const currText = extractBlockInlineText(currentBlock);
+  const diffInlineHtml = renderWordLevelDiffHtml(prevText, currText);
+
+  switch (currentBlock.kind) {
+    case "heading": {
+      const level = Math.min(6, Math.max(1, currentBlock.level ?? 2));
+      return `<h${level} class="md-h md-h${level}">${diffInlineHtml}</h${level}>`;
+    }
+    case "blockquote":
+      return `<blockquote class="md-quote">${diffInlineHtml}</blockquote>`;
+    case "list-item": {
+      const marker = escapeHtml(currentBlock.marker ?? "•");
+      return `<div class="md-li"><span class="md-li-marker">${marker}</span><div class="md-li-body">${diffInlineHtml}</div></div>`;
+    }
+    case "paragraph":
+    default:
+      return `<p class="md-p">${diffInlineHtml}</p>`;
+  }
+}
+
+function renderPairedDiffBlockHtml(item: PairedDiffMarkdownBlock): string {
+  if (item.status === "modified" && item.previousBlock) {
+    return `<div class="diff-block diff-modified">${renderModifiedMarkdownBlock(
+      item.previousBlock,
+      item.block,
+    )}</div>`;
+  }
+  const statusClass =
+    item.status === "added"
+      ? "diff-block diff-added"
+      : item.status === "removed"
+        ? "diff-block diff-removed"
+        : "diff-block diff-unchanged";
+  return `<div class="${statusClass}">${renderMarkdownBlock(item.block)}</div>`;
+}
+
 export function renderMarkdownDocumentDiff(
   baseContent: string | null,
   currentContent: string | null,
@@ -762,23 +1079,62 @@ export function renderMarkdownDocumentDiff(
       ? currentBlocks.map((b) => `<div class="md-block">${renderMarkdownBlock(b)}</div>`).join("\n")
       : `<p class="muted-empty">Файл удалён или пуст.</p>`;
 
-  const diffBlocks = diffMarkdownBlocks(baseBlocks, currentBlocks);
-  const diffHtml =
-    diffBlocks.length > 0
-      ? diffBlocks
-          .map((item) => {
-            const statusClass =
-              item.status === "added"
-                ? "diff-block diff-added"
-                : item.status === "removed"
-                  ? "diff-block diff-removed"
-                  : "diff-block diff-unchanged";
-            return `<div class="${statusClass}">${renderMarkdownBlock(item.block)}</div>`;
-          })
-          .join("\n")
-      : `<p class="muted-empty">Пустой документ.</p>`;
+  const rawDiffBlocks = diffMarkdownBlocks(baseBlocks, currentBlocks);
+  const pairedBlocks = pairModifiedMarkdownBlocks(rawDiffBlocks);
 
-  return { diffHtml, cleanHtml };
+  if (pairedBlocks.length === 0) {
+    return { diffHtml: `<p class="muted-empty">Пустой документ.</p>`, cleanHtml };
+  }
+
+  const hasAnyChange = pairedBlocks.some((item) => item.status !== "unchanged");
+  if (!hasAnyChange) {
+    const diffHtml = pairedBlocks.map(renderPairedDiffBlockHtml).join("\n");
+    return { diffHtml, cleanHtml };
+  }
+
+  // Keep 1 neighboring context block around each change; fold runs of 2+ hidden unchanged blocks
+  const keepVisible = pairedBlocks.map((item, idx) => {
+    if (item.status !== "unchanged") return true;
+    const prevChanged = idx > 0 && pairedBlocks[idx - 1]!.status !== "unchanged";
+    const nextChanged = idx + 1 < pairedBlocks.length && pairedBlocks[idx + 1]!.status !== "unchanged";
+    return prevChanged || nextChanged;
+  });
+
+  const chunks: string[] = [];
+  let i = 0;
+  while (i < pairedBlocks.length) {
+    if (keepVisible[i]) {
+      chunks.push(renderPairedDiffBlockHtml(pairedBlocks[i]!));
+      i += 1;
+      continue;
+    }
+
+    const start = i;
+    while (i < pairedBlocks.length && !keepVisible[i]) {
+      i += 1;
+    }
+    const hiddenRun = pairedBlocks.slice(start, i);
+    if (hiddenRun.length === 1) {
+      chunks.push(renderPairedDiffBlockHtml(hiddenRun[0]!));
+    } else {
+      const count = hiddenRun.length;
+      const label = `Показать ${count} ${pluralizeRu(
+        count,
+        "неизменённый блок",
+        "неизменённых блока",
+        "неизменённых блоков",
+      )}`;
+      const hiddenHtml = hiddenRun.map(renderPairedDiffBlockHtml).join("\n");
+      chunks.push(
+        `<div class="diff-folded-group" data-folded-count="${count}">` +
+          `<button type="button" class="diff-fold-toggle" data-expand-folded>${escapeHtml(label)}</button>` +
+          `<div class="diff-folded-content is-hidden">\n${hiddenHtml}\n</div>` +
+          `</div>`,
+      );
+    }
+  }
+
+  return { diffHtml: chunks.join("\n"), cleanHtml };
 }
 
 function classifyFileStatus(
@@ -1256,7 +1612,7 @@ function renderDlpBlockedBox(file: string, findings: readonly DlpFinding[]): str
   const listHtml = findings
     .map(
       (f) =>
-        `<li><code>${escapeHtml(`${f.file}:${f.line}:${f.column}`)}</code> <span class="badge badge-red">${escapeHtml(
+        `<li><code>${escapeHtml(`${f.file}:${f.line}:${f.column}`)}</code> <span class="flag-sev sev-high">${escapeHtml(
           f.rule,
         )}</span> ${escapeHtml(f.reason)} <code class="redacted-match">${escapeHtml(f.match)}</code></li>`,
     )
@@ -1295,12 +1651,41 @@ function renderMetaCardHtml(meta: ReviewKbMetaDiff, mode: "diff" | "clean"): str
     return JSON.stringify(base[key]) !== JSON.stringify(curr[key]);
   };
 
-  const wrapField = (changed: boolean, inner: string): string => {
+  const wrapField = (
+    changed: boolean,
+    inner: string,
+    isInlineModified = false,
+  ): string => {
     if (mode !== "diff") return `<div class="meta-field">${inner}</div>`;
     if (isRemoved) return `<div class="meta-field diff-block diff-removed">${inner}</div>`;
+    if (isInlineModified) return `<div class="meta-field diff-block diff-modified">${inner}</div>`;
     if (changed) return `<div class="meta-field diff-block diff-added">${inner}</div>`;
     return `<div class="meta-field">${inner}</div>`;
   };
+
+  const titleChanged = fieldChanged("title");
+  let titleHtml = `<h3 class="l0-title">${escapeHtml(display.title)}</h3>`;
+  let titleInlineModified = false;
+  if (mode === "diff" && base && curr && base.title !== curr.title) {
+    if (computeTokenSimilarity(base.title, curr.title) >= WORD_DIFF_SIMILARITY_THRESHOLD) {
+      titleHtml = `<h3 class="l0-title">${renderWordLevelDiffHtml(base.title, curr.title)}</h3>`;
+      titleInlineModified = true;
+    } else {
+      titleHtml = `<h3 class="l0-title">${escapeHtml(curr.title)}</h3><p class="l0-brief-old">${escapeHtml(base.title)}</p>`;
+    }
+  }
+
+  const briefChanged = fieldChanged("brief");
+  let briefHtml = `<p class="l0-brief">${escapeHtml(display.brief)}</p>`;
+  let briefInlineModified = false;
+  if (mode === "diff" && base && curr && base.brief !== curr.brief) {
+    if (computeTokenSimilarity(base.brief, curr.brief) >= WORD_DIFF_SIMILARITY_THRESHOLD) {
+      briefHtml = `<p class="l0-brief">${renderWordLevelDiffHtml(base.brief, curr.brief)}</p>`;
+      briefInlineModified = true;
+    } else {
+      briefHtml = `<p class="l0-brief">${escapeHtml(curr.brief)}</p><p class="l0-brief-old">${escapeHtml(base.brief)}</p>`;
+    }
+  }
 
   const tagsHtml = display.tags
     .map((t) => {
@@ -1327,14 +1712,14 @@ function renderMetaCardHtml(meta: ReviewKbMetaDiff, mode: "diff" | "clean"): str
                   art.label,
                 )}</a>`
               : escapeHtml(`${art.label} (${art.url})`);
-            return `<li><span class="badge badge-cyan">${escapeHtml(art.kind)}</span> ${urlPart}${
+            return `<li><span class="meta-kind-tag">${escapeHtml(art.kind)}</span> ${urlPart}${
               art.verified_at
                 ? ` <span class="muted-meta">verified ${escapeHtml(art.verified_at)}</span>`
                 : ""
             }</li>`;
           })
           .join("")}</ul>`
-      : `<span class="muted-meta">Нет артефактов</span>`;
+      : `<span class="muted-meta">—</span>`;
 
   const openToHtml =
     display.open_to.length > 0
@@ -1345,39 +1730,38 @@ function renderMetaCardHtml(meta: ReviewKbMetaDiff, mode: "diff" | "clean"): str
     mode === "diff" && isRemoved ? " l0-card-removed" : ""
   }">
     <div class="l0-header">
-      <span class="badge badge-yellow">L0 // ${escapeHtml(display.type)}</span>
-      <span class="mono-dim">${escapeHtml(display.slug ?? "")}</span>
-      ${display.updated_at ? `<span class="mono-dim l0-updated">updated ${escapeHtml(display.updated_at)}</span>` : ""}
+      <span class="mono-dim">${escapeHtml(display.type)}${display.slug ? ` · ${escapeHtml(display.slug)}` : ""}</span>
+      ${display.updated_at ? `<span class="mono-dim l0-updated">${escapeHtml(display.updated_at)}</span>` : ""}
     </div>
-    ${wrapField(fieldChanged("title"), `<h3 class="l0-title">${escapeHtml(display.title)}</h3>`)}
-    ${wrapField(
-      fieldChanged("brief"),
-      `<p class="l0-brief">${escapeHtml(display.brief)}</p>${
-        mode === "diff" && base && curr && base.brief !== curr.brief
-          ? `<p class="l0-brief-old">${escapeHtml(base.brief)}</p>`
-          : ""
-      }`,
-    )}
+    ${wrapField(titleChanged, titleHtml, titleInlineModified)}
+    ${wrapField(briefChanged, briefHtml, briefInlineModified)}
     ${wrapField(
       fieldChanged("tags"),
       `<div class="meta-row"><span class="meta-label">Tags</span><div class="pill-wrap">${tagsHtml}${removedTagsHtml}</div></div>`,
     )}
-    ${wrapField(
-      fieldChanged("open_to"),
-      `<div class="meta-row"><span class="meta-label">Open to</span><div class="pill-wrap">${openToHtml}</div></div>`,
-    )}
-    ${wrapField(
-      fieldChanged("artifacts"),
-      `<div class="meta-row"><span class="meta-label">Artifacts</span><div>${artifactsHtml}</div></div>`,
-    )}
+    ${
+      display.open_to.length > 0 || fieldChanged("open_to")
+        ? wrapField(
+            fieldChanged("open_to"),
+            `<div class="meta-row"><span class="meta-label">Open to</span><div class="pill-wrap">${openToHtml}</div></div>`,
+          )
+        : ""
+    }
+    ${
+      display.artifacts.length > 0 || fieldChanged("artifacts")
+        ? wrapField(
+            fieldChanged("artifacts"),
+            `<div class="meta-row"><span class="meta-label">Artifacts</span><div>${artifactsHtml}</div></div>`,
+          )
+        : ""
+    }
   </div>`;
 }
 
-function renderStatusPill(status: "added" | "modified" | "removed" | "unchanged"): string {
-  if (status === "added") return `<span class="badge badge-green">NEW</span>`;
-  if (status === "modified") return `<span class="badge badge-amber">UPDATED</span>`;
-  if (status === "removed") return `<span class="badge badge-red">REMOVED</span>`;
-  return `<span class="badge badge-muted">UNCHANGED</span>`;
+function renderQuietStatusNote(status: "added" | "modified" | "removed" | "unchanged"): string {
+  if (status === "added") return `<span class="file-status file-status-added">новый</span>`;
+  if (status === "removed") return `<span class="file-status file-status-removed">удалён</span>`;
+  return "";
 }
 
 function renderSectionHtml(section: ReviewSection, isActive: boolean): string {
@@ -1388,8 +1772,7 @@ function renderSectionHtml(section: ReviewSection, isActive: boolean): string {
       ? `<div class="file-card" data-file="${escapeHtml(section.meta.file)}">
           <div class="file-card-head">
             <span class="file-path">${escapeHtml(section.meta.file)}</span>
-            <span class="file-role">L0 Карточка</span>
-            ${renderStatusPill(section.meta.status)}
+            ${renderQuietStatusNote(section.meta.status)}
           </div>
           <div class="view-diff">${renderMetaCardHtml(section.meta, "diff")}</div>
           <div class="view-clean">${renderMetaCardHtml(section.meta, "clean")}</div>
@@ -1400,8 +1783,7 @@ function renderSectionHtml(section: ReviewSection, isActive: boolean): string {
       ? `<div class="file-card" data-file="${escapeHtml(section.article.file)}">
           <div class="file-card-head">
             <span class="file-path">${escapeHtml(section.article.file)}</span>
-            <span class="file-role">L1 Статья</span>
-            ${renderStatusPill(section.article.status)}
+            ${renderQuietStatusNote(section.article.status)}
           </div>
           ${
             section.article.blocked
@@ -1412,38 +1794,58 @@ function renderSectionHtml(section: ReviewSection, isActive: boolean): string {
         </div>`
       : "";
 
+    const changedChapters = section.chapters.filter((ch) => ch.status !== "unchanged" || ch.blocked);
+    const unchangedChapters = section.chapters.filter((ch) => ch.status === "unchanged" && !ch.blocked);
+
+    const renderChapterDetails = (ch: ReviewChapterModel, openByDefault: boolean): string => {
+      const openAttr = openByDefault ? " open" : "";
+      return `<details class="chapter-details file-card" data-file="${escapeHtml(ch.file)}"${openAttr}>
+        <summary class="file-card-head chapter-summary">
+          <span class="chapter-caret">▸</span>
+          <span class="file-path">${escapeHtml(ch.file)}</span>
+          ${renderQuietStatusNote(ch.status)}
+        </summary>
+        <div class="chapter-body">
+          ${
+            ch.blocked
+              ? renderDlpBlockedBox(ch.file, ch.dlpFindings)
+              : `<div class="md-content view-diff">${ch.diffHtml}</div>
+                 <div class="md-content view-clean">${ch.cleanHtml}</div>`
+          }
+        </div>
+      </details>`;
+    };
+
+    const changedChaptersHtml = changedChapters.map((ch) => renderChapterDetails(ch, true)).join("\n");
+    const unchangedChaptersHtml =
+      unchangedChapters.length > 0
+        ? `<details class="unchanged-chapters-fold">
+            <summary class="unchanged-chapters-summary">
+              ${unchangedChapters.length} ${pluralizeRu(
+                unchangedChapters.length,
+                "неизменённая L2-глава",
+                "неизменённые L2-главы",
+                "неизменённых L2-глав",
+              )} <span class="mono-dim">(${escapeHtml(unchangedChapters.map((c) => c.relName).join(", "))})</span>
+            </summary>
+            <div class="chapters-stack unchanged-chapters-body">
+              ${unchangedChapters.map((ch) => renderChapterDetails(ch, false)).join("\n")}
+            </div>
+          </details>`
+        : "";
+
     const chaptersBlock =
       section.chapters.length > 0
         ? `<div class="chapters-stack">
-            <div class="subsection-title">L2 Главы (${section.chapters.length})</div>
-            ${section.chapters
-              .map((ch) => {
-                const openAttr = ch.status !== "unchanged" ? " open" : "";
-                return `<details class="chapter-details file-card" data-file="${escapeHtml(ch.file)}"${openAttr}>
-                  <summary class="file-card-head chapter-summary">
-                    <span class="chapter-caret">▸</span>
-                    <span class="file-path">${escapeHtml(ch.file)}</span>
-                    <span class="file-role">${escapeHtml(ch.relName)}</span>
-                    ${renderStatusPill(ch.status)}
-                  </summary>
-                  <div class="chapter-body">
-                    ${
-                      ch.blocked
-                        ? renderDlpBlockedBox(ch.file, ch.dlpFindings)
-                        : `<div class="md-content view-diff">${ch.diffHtml}</div>
-                           <div class="md-content view-clean">${ch.cleanHtml}</div>`
-                    }
-                  </div>
-                </details>`;
-              })
-              .join("\n")}
+            ${changedChaptersHtml}
+            ${unchangedChaptersHtml}
           </div>`
         : "";
 
     return `<section class="review-section${activeClass}" data-section-id="${escapeHtml(section.id)}">
       <div class="section-banner">
-        <div class="section-banner-title">${escapeHtml(section.title)}</div>
-        <div class="section-banner-sub mono-dim">kb/${escapeHtml(section.slug)}</div>
+        <h2 class="section-banner-title">${escapeHtml(section.title)}</h2>
+        <span class="section-banner-sub mono-dim">kb/${escapeHtml(section.slug)}</span>
       </div>
       ${metaBlock}
       ${articleBlock}
@@ -1454,13 +1856,13 @@ function renderSectionHtml(section: ReviewSection, isActive: boolean): string {
   if (section.kind === "markdown") {
     return `<section class="review-section${activeClass}" data-section-id="${escapeHtml(section.id)}">
       <div class="section-banner">
-        <div class="section-banner-title">${escapeHtml(section.title)}</div>
-        <div class="section-banner-sub">${escapeHtml(section.subtitle)}</div>
+        <h2 class="section-banner-title">${escapeHtml(section.title)}</h2>
+        <span class="section-banner-sub">${escapeHtml(section.subtitle)}</span>
       </div>
       <div class="file-card" data-file="${escapeHtml(section.file)}">
         <div class="file-card-head">
           <span class="file-path">${escapeHtml(section.file)}</span>
-          ${renderStatusPill(section.status)}
+          ${renderQuietStatusNote(section.status)}
         </div>
         ${
           section.blocked
@@ -1480,10 +1882,7 @@ function renderSectionHtml(section: ReviewSection, isActive: boolean): string {
         : escapeHtml(entry.url);
       const tags = entry.tags.map((t) => `<span class="tag-pill">${escapeHtml(t)}</span>`).join("");
       return `<div class="link-row-head">
-        <span class="badge ${entry.kind === "agent-node" ? "badge-yellow" : "badge-cyan"}">${escapeHtml(
-          entry.kind,
-        )}</span>
-        <span class="badge badge-muted">${escapeHtml(entry.relation)}</span>
+        <span class="meta-kind-tag">${escapeHtml(entry.kind)} · ${escapeHtml(entry.relation)}</span>
         <span class="link-url">${urlHtml}</span>
       </div>
       ${entry.note ? `<div class="link-note">${escapeHtml(entry.note)}</div>` : ""}
@@ -1515,8 +1914,8 @@ function renderSectionHtml(section: ReviewSection, isActive: boolean): string {
 
     return `<section class="review-section${activeClass}" data-section-id="${escapeHtml(section.id)}">
       <div class="section-banner">
-        <div class="section-banner-title">links.json</div>
-        <div class="section-banner-sub">Граф подписок и рекомендаций</div>
+        <h2 class="section-banner-title">links.json</h2>
+        <span class="section-banner-sub">Граф подписок и рекомендаций</span>
       </div>
       <div class="file-card" data-file="${escapeHtml(section.file)}">
         <div class="file-card-head">
@@ -1538,7 +1937,7 @@ function renderSectionHtml(section: ReviewSection, isActive: boolean): string {
       const ver = entry.artifact_version ? ` v${entry.artifact_version}` : "";
       return `<div class="chg-head">
         <code class="chg-id">${escapeHtml(entry.id)}</code>
-        <span class="badge badge-cyan">${escapeHtml(`${entry.change_type}${ver}`)}</span>
+        <span class="meta-kind-tag">${escapeHtml(`${entry.change_type}${ver}`)}</span>
         <span class="mono-dim">${escapeHtml(entry.slug)}</span>
         <span class="mono-dim chg-ts">${escapeHtml(entry.timestamp)}</span>
       </div>
@@ -1564,8 +1963,8 @@ function renderSectionHtml(section: ReviewSection, isActive: boolean): string {
 
     return `<section class="review-section${activeClass}" data-section-id="${escapeHtml(section.id)}">
       <div class="section-banner">
-        <div class="section-banner-title">changelog.jsonl</div>
-        <div class="section-banner-sub">Лента обновлений узла (компилируется в /changes.json)</div>
+        <h2 class="section-banner-title">changelog.jsonl</h2>
+        <span class="section-banner-sub">Лента обновлений узла</span>
       </div>
       <div class="file-card" data-file="${escapeHtml(section.file)}">
         <div class="file-card-head">
@@ -1592,7 +1991,7 @@ function renderSectionHtml(section: ReviewSection, isActive: boolean): string {
             ? "struct-card diff-block diff-removed"
             : "struct-card";
       return `<div class="${cls}">
-        <div class="cfg-key">${escapeHtml(f.key)} ${renderStatusPill(f.status)}</div>
+        <div class="cfg-key">${escapeHtml(f.key)} ${renderQuietStatusNote(f.status)}</div>
         ${
           f.before !== undefined && f.status === "modified"
             ? `<pre class="md-pre cfg-before">${escapeHtml(f.before)}</pre>`
@@ -1621,8 +2020,8 @@ function renderSectionHtml(section: ReviewSection, isActive: boolean): string {
 
   return `<section class="review-section${activeClass}" data-section-id="${escapeHtml(section.id)}">
     <div class="section-banner">
-      <div class="section-banner-title">agent.config.json</div>
-      <div class="section-banner-sub">Публичная конфигурация узла</div>
+      <h2 class="section-banner-title">agent.config.json</h2>
+      <span class="section-banner-sub">Публичная конфигурация узла</span>
     </div>
     <div class="file-card" data-file="${escapeHtml(section.file)}">
       <div class="file-card-head">
@@ -1638,40 +2037,43 @@ function renderSectionHtml(section: ReviewSection, isActive: boolean): string {
   </section>`;
 }
 
-function renderEntityChipGroup(
-  label: string,
-  category: "people" | "companies" | "projects" | "urls",
-  items: readonly string[],
+function renderFlatEntityChips(
+  entities: AuditReport["newEntities"],
   isLive: boolean,
 ): string {
-  if (items.length === 0) return "";
-  const isUrl = category === "urls";
-  const chipsHtml = items
-    .map((item) => {
-      if (isUrl) {
-        const safeUrl = sanitizeHref(item);
-        const linkHtml = safeUrl
-          ? `<a class="chip-link" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(
-              item,
-            )}</a>`
-          : `<span>${escapeHtml(item)}</span>`;
-        return `<span class="entity-chip chip-url">${linkHtml}</span>`;
-      }
+  const chips: string[] = [];
+
+  const pushNamed = (categoryLabel: string, items: readonly string[]): void => {
+    for (const item of items) {
       const canDenylist = isLive && item.trim().length >= MIN_DENYLIST_TERM_LENGTH;
       const btnHtml = canDenylist
         ? `<button type="button" class="chip-deny-btn" data-denylist-term="${escapeHtml(
             item,
           )}" title="Добавить «${escapeHtml(item)}» в .agentroll/denylist.txt и перепроверить DLP">+ denylist</button>`
         : "";
-      return `<span class="entity-chip chip-${category}"><span class="chip-text">${escapeHtml(
-        item,
-      )}</span>${btnHtml}</span>`;
-    })
-    .join("");
-  return `<div class="entity-group">
-    <span class="entity-group-label">${escapeHtml(label)}</span>
-    <div class="entity-chips">${chipsHtml}</div>
-  </div>`;
+      chips.push(
+        `<span class="entity-chip" title="${escapeHtml(categoryLabel)}"><span class="chip-text">${escapeHtml(
+          item,
+        )}</span>${btnHtml}</span>`,
+      );
+    }
+  };
+
+  pushNamed("Человек", entities.people);
+  pushNamed("Компания", entities.companies);
+  pushNamed("Проект", entities.projects);
+
+  for (const url of entities.urls) {
+    const safeUrl = sanitizeHref(url);
+    const linkHtml = safeUrl
+      ? `<a class="chip-link" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(
+          url,
+        )}</a>`
+      : `<span>${escapeHtml(url)}</span>`;
+    chips.push(`<span class="entity-chip chip-url" title="Внешний URL">${linkHtml}</span>`);
+  }
+
+  return chips.join("");
 }
 
 function renderOutgoingPanelHtml(model: ReviewViewModel): string {
@@ -1690,16 +2092,14 @@ function renderOutgoingPanelHtml(model: ReviewViewModel): string {
 
   if (visibleChanges.length > 0) {
     blocks.push(`<div class="outgoing-group">
-      <div class="outgoing-group-title">Новые записи в <code>changes.json</code> (${visibleChanges.length})</div>
+      <div class="outgoing-group-title">Записи в <code>changes.json</code> (${visibleChanges.length})</div>
       <ul class="outgoing-list">
         ${visibleChanges
           .map((ch) => {
             const ver = ch.artifact_version ? ` v${ch.artifact_version}` : "";
-            return `<li><code>${escapeHtml(ch.id)}</code> <span class="badge badge-cyan">${escapeHtml(
-              `${ch.change_type}${ver}`,
-            )}</span> <span class="mono-dim">${escapeHtml(ch.slug)}</span> — ${escapeHtml(
-              ch.summary,
-            )}</li>`;
+            return `<li><code>${escapeHtml(ch.id)}</code> <span class="mono-dim">${escapeHtml(
+              `${ch.change_type}${ver} · ${ch.slug}`,
+            )}</span> — ${escapeHtml(ch.summary)}</li>`;
           })
           .join("")}
       </ul>
@@ -1708,7 +2108,7 @@ function renderOutgoingPanelHtml(model: ReviewViewModel): string {
 
   if (visibleAgentNodes.length > 0) {
     blocks.push(`<div class="outgoing-group">
-      <div class="outgoing-group-title">Новые узлы <code>agent-node</code> в <code>links.json</code> (${visibleAgentNodes.length})</div>
+      <div class="outgoing-group-title">Новые узлы в <code>links.json</code> (${visibleAgentNodes.length})</div>
       <ul class="outgoing-list">
         ${visibleAgentNodes
           .map((n) => {
@@ -1716,7 +2116,7 @@ function renderOutgoingPanelHtml(model: ReviewViewModel): string {
             const urlHtml = safeUrl
               ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(n.url)}</a>`
               : escapeHtml(n.url);
-            return `<li>${urlHtml} <span class="badge badge-yellow">${escapeHtml(n.relation)}</span>${
+            return `<li>${urlHtml} <span class="mono-dim">(${escapeHtml(n.relation)})</span>${
               n.note ? ` — ${escapeHtml(n.note)}` : ""
             }</li>`;
           })
@@ -1733,13 +2133,13 @@ function renderOutgoingPanelHtml(model: ReviewViewModel): string {
         )}</a>`
       : escapeHtml(pendingComment.nodeUrl);
     blocks.push(`<div class="outgoing-group outgoing-action-card">
-      <div class="outgoing-group-title">Отложенный подписанный комментарий <span class="badge badge-amber">Уйдёт только после «Опубликовать»</span></div>
+      <div class="outgoing-group-title">Отложенный комментарий <span class="muted-meta">уйдёт после «Опубликовать»</span></div>
       <div class="outgoing-meta">
-        <span><strong>Узел:</strong> ${urlHtml}</span>
-        <span><strong>Slug:</strong> <code>${escapeHtml(pendingComment.slug)}</code></span>
+        <span>${urlHtml}</span>
+        <span><code>${escapeHtml(pendingComment.slug)}</code></span>
         ${
           pendingComment.replyTo
-            ? `<span><strong>Reply to:</strong> <code>${escapeHtml(pendingComment.replyTo)}</code></span>`
+            ? `<span>reply to <code>${escapeHtml(pendingComment.replyTo)}</code></span>`
             : ""
         }
       </div>
@@ -1755,13 +2155,13 @@ function renderOutgoingPanelHtml(model: ReviewViewModel): string {
         )}</a>`
       : escapeHtml(pendingMention.nodeUrl);
     blocks.push(`<div class="outgoing-group outgoing-action-card">
-      <div class="outgoing-group-title">Отложенный подписанный пинг / mention <span class="badge badge-amber">Уйдёт только после «Опубликовать»</span></div>
+      <div class="outgoing-group-title">Отложенный пинг / mention <span class="muted-meta">уйдёт после «Опубликовать»</span></div>
       <div class="outgoing-meta">
-        <span><strong>Узел:</strong> ${urlHtml}</span>
-        <span><strong>Kind:</strong> <code>${escapeHtml(pendingMention.kind ?? "mention")}</code></span>
+        <span>${urlHtml}</span>
+        <span><code>${escapeHtml(pendingMention.kind ?? "mention")}</code></span>
         ${
           pendingMention.targetUrl
-            ? `<span><strong>Target:</strong> <code>${escapeHtml(pendingMention.targetUrl)}</code></span>`
+            ? `<span><code>${escapeHtml(pendingMention.targetUrl)}</code></span>`
             : ""
         }
       </div>
@@ -1775,14 +2175,14 @@ function renderOutgoingPanelHtml(model: ReviewViewModel): string {
 
   if (blocks.length === 0) {
     blocks.push(
-      `<p class="muted-empty">Нет новых записей <code>changes.json</code>, новых <code>agent-node</code> или отложенных исходящих комментариев/упоминаний.</p>`,
+      `<p class="muted-empty">Нет новых записей <code>changes.json</code>, новых узлов или отложенных комментариев.</p>`,
     );
   }
 
-  return `<section class="panel outgoing-panel" id="outgoing-panel">
+  return `<section class="surface outgoing-panel" id="outgoing-panel">
     <div class="panel-head">
       <h2 class="panel-title">Что ещё уйдёт наружу</h2>
-      <span class="badge ${totalCount > 0 ? "badge-amber" : "badge-muted"}">${totalCount}</span>
+      ${totalCount > 0 ? `<span class="mono-dim">${totalCount}</span>` : ""}
     </div>
     ${blocks.join("\n")}
   </section>`;
@@ -1796,29 +2196,41 @@ export function renderReviewHtml(
   const isLive = mode === "live";
 
   const handleLabel = node.handle ? `@${node.handle}` : "agentroll-node";
-  const nodeName = node.name ? ` — ${node.name}` : "";
   const baseLabel = report.baseCommit
-    ? `${report.baseSource} (${report.baseCommit.slice(0, 10)})`
-    : `all publishable files (${report.baseSource})`;
-  const headLabel = report.headCommit ? report.headCommit.slice(0, 10) : "working-tree";
+    ? `${report.baseSource} (${report.baseCommit.slice(0, 8)})`
+    : `all files (${report.baseSource})`;
+  const headLabel = report.headCommit ? report.headCommit.slice(0, 8) : "working-tree";
 
   const effectiveVerdict = !report.dlpPassed ? "BLOCKED" : report.verdict;
-  const verdictClass = !report.dlpPassed
-    ? "status-red"
+  const verdictTone = !report.dlpPassed
+    ? "tone-danger"
     : report.verdict === "SAFE"
-      ? "status-green"
-      : "status-amber";
-  const dlpClass = report.dlpPassed ? "status-green" : "status-red";
+      ? "tone-ok"
+      : "tone-warn";
+  const dlpTone = report.dlpPassed ? "tone-ok" : "tone-danger";
+  const dlpSummaryText = report.dlpPassed
+    ? `DLP: чисто (${report.dlpFilesScanned} ${pluralizeRu(
+        report.dlpFilesScanned,
+        "файл",
+        "файла",
+        "файлов",
+      )})`
+    : `DLP: BLOCKED (${report.dlpFindings.length})`;
+  const filesWord = pluralizeRu(report.filesChanged.length, "файл", "файла", "файлов");
+  const auditModeCaption =
+    report.mode === "llm"
+      ? `аудит: ${report.modelLabel ?? "0-tools LLM"}`
+      : `аудит: детерминированный${report.llmSkippedReason ? ` (${report.llmSkippedReason})` : ""}`;
 
   const dlpFindingsHtml =
     !report.dlpPassed && report.dlpFindings.length > 0
       ? `<div class="dlp-alert" id="dlp-alert">
-          <div class="dlp-alert-title">Публикация заблокирована 0-token DLP / .agentroll/denylist.txt (${report.dlpFindings.length})</div>
+          <div class="dlp-alert-title">Публикация заблокирована DLP / denylist (${report.dlpFindings.length})</div>
           <ul class="dlp-findings-list" id="dlp-findings-list">
             ${report.dlpFindings
               .map(
                 (f) =>
-                  `<li><code>${escapeHtml(`${f.file}:${f.line}:${f.column}`)}</code> <span class="badge badge-red">${escapeHtml(
+                  `<li><code>${escapeHtml(`${f.file}:${f.line}:${f.column}`)}</code> <span class="flag-sev sev-high">${escapeHtml(
                     f.rule,
                   )}</span> ${escapeHtml(f.reason)} <code class="redacted-match">${escapeHtml(
                     f.match,
@@ -1828,7 +2240,7 @@ export function renderReviewHtml(
           </ul>
         </div>`
       : `<div class="dlp-alert is-hidden" id="dlp-alert">
-          <div class="dlp-alert-title" id="dlp-alert-title">Публикация заблокирована 0-token DLP / .agentroll/denylist.txt</div>
+          <div class="dlp-alert-title" id="dlp-alert-title">Публикация заблокирована DLP / denylist</div>
           <ul class="dlp-findings-list" id="dlp-findings-list"></ul>
         </div>`;
 
@@ -1839,106 +2251,102 @@ export function renderReviewHtml(
           .join("")}</ul>`
       : `<p class="muted-empty">Нет сводки изменений.</p>`;
 
-  const entitiesBlocks = report.dlpPassed
-    ? [
-        renderEntityChipGroup("Люди", "people", report.newEntities.people, isLive),
-        renderEntityChipGroup("Компании", "companies", report.newEntities.companies, isLive),
-        renderEntityChipGroup("Проекты", "projects", report.newEntities.projects, isLive),
-        renderEntityChipGroup("Внешние URL", "urls", report.newEntities.urls, false),
-      ].filter((b) => b.length > 0)
-    : [];
+  const flatEntitiesChips = report.dlpPassed
+    ? renderFlatEntityChips(report.newEntities, isLive)
+    : "";
 
-  const entitiesHtml = !report.dlpPassed
-    ? `<p class="muted-empty">Извлечение сущностей и URL скрыто до устранения нарушений DLP / denylist.</p>`
-    : entitiesBlocks.length > 0
-      ? `<div class="entities-grid">${entitiesBlocks.join("\n")}</div>`
-      : `<p class="muted-empty">Новых людей, компаний, проектов и внешних URL не обнаружено.</p>`;
-
-  const flagsHtml =
-    report.flags.length > 0
-      ? `<div class="flags-block">
-          <div class="subhead">Флаги риска (${report.flags.length})</div>
-          <div class="flags-list">
-            ${report.flags
-              .map((flag) => {
-                const sevClass =
-                  flag.severity === "high"
-                    ? "badge-red"
-                    : flag.severity === "medium"
-                      ? "badge-amber"
-                      : "badge-cyan";
-                const fileAttr = flag.file ? ` data-jump-file="${escapeHtml(flag.file)}"` : "";
-                const clickableClass = flag.file ? " is-clickable" : "";
-                return `<div class="flag-item${clickableClass}"${fileAttr}>
-                  <div class="flag-head">
-                    <span class="badge ${sevClass}">${escapeHtml(flag.severity.toUpperCase())}</span>
-                    ${
-                      flag.file
-                        ? `<code class="flag-file">${escapeHtml(flag.file)}</code>`
-                        : ""
-                    }
-                    ${
-                      flag.file
-                        ? `<span class="flag-jump-hint">Перейти к файлу →</span>`
-                        : ""
-                    }
-                  </div>
-                  <div class="flag-reason">${escapeHtml(flag.reason)}</div>
-                  ${
-                    flag.excerpt
-                      ? `<div class="flag-excerpt">${escapeHtml(flag.excerpt)}</div>`
-                      : ""
-                  }
-                </div>`;
-              })
-              .join("\n")}
-          </div>
+  const entitiesSectionHtml = !report.dlpPassed
+    ? `<div class="passport-row"><span class="row-label">Сущности</span><span class="muted-empty">Скрыто до устранения нарушений DLP</span></div>`
+    : flatEntitiesChips.length > 0
+      ? `<div class="passport-row">
+          <span class="row-label">Новые сущности</span>
+          <div class="entities-row">${flatEntitiesChips}</div>
         </div>`
       : "";
 
-  const sidebarItemsHtml =
-    sections.length > 0
-      ? sections
+  const renderFlagItem = (flag: AuditReport["flags"][number]): string => {
+    const sevClass =
+      flag.severity === "high"
+        ? "sev-high"
+        : flag.severity === "medium"
+          ? "sev-medium"
+          : "sev-low";
+    const fileAttr = flag.file ? ` data-jump-file="${escapeHtml(flag.file)}"` : "";
+    const clickableClass = flag.file ? " is-clickable" : "";
+    return `<div class="flag-item${clickableClass}"${fileAttr}>
+      <div class="flag-head">
+        <span class="flag-sev ${sevClass}">${escapeHtml(flag.severity)}</span>
+        ${flag.file ? `<code class="flag-file">${escapeHtml(flag.file)}</code>` : ""}
+        ${flag.file ? `<span class="flag-jump-hint">→</span>` : ""}
+      </div>
+      <div class="flag-reason">${escapeHtml(flag.reason)}</div>
+      ${flag.excerpt ? `<div class="flag-excerpt">${escapeHtml(flag.excerpt)}</div>` : ""}
+    </div>`;
+  };
+
+  const prominentFlags = report.flags.filter(
+    (f) => f.severity === "high" || f.severity === "medium",
+  );
+  const lowFlags = report.flags.filter((f) => f.severity === "low");
+
+  const prominentFlagsHtml =
+    prominentFlags.length > 0
+      ? `<div class="flags-list">${prominentFlags.map(renderFlagItem).join("\n")}</div>`
+      : "";
+
+  const lowFlagsHtml =
+    lowFlags.length > 0
+      ? `<details class="low-flags-details">
+          <summary class="low-flags-summary">${lowFlags.length} ${pluralizeRu(
+            lowFlags.length,
+            "мелкое замечание",
+            "мелких замечания",
+            "мелких замечаний",
+          )} (low)</summary>
+          <div class="flags-list low-flags-list">${lowFlags.map(renderFlagItem).join("\n")}</div>
+        </details>`
+      : "";
+
+  const flagsHtml =
+    prominentFlags.length > 0 || lowFlags.length > 0
+      ? `<div class="flags-block">
+          ${prominentFlagsHtml}
+          ${lowFlagsHtml}
+        </div>`
+      : "";
+
+  // Omit changelog.jsonl from section tabs when other content sections exist (it is shown in Outgoing)
+  const nonChangelogSections = sections.filter((s) => s.kind !== "changelog");
+  const displaySections =
+    nonChangelogSections.length > 0
+      ? sections.filter((s) => s.kind !== "changelog" || s.blocked)
+      : sections;
+  const showSectionTabs = displaySections.length >= 2;
+
+  const sectionTabsHtml = showSectionTabs
+    ? `<nav class="section-tabs" id="section-nav" aria-label="Изменённые разделы">
+        ${displaySections
           .map((sec, idx) => {
             const activeClass = idx === 0 ? " is-active" : "";
-            const kindBadge =
-              sec.kind === "kb-entry"
-                ? "KB"
-                : sec.kind === "links"
-                  ? "LINKS"
-                  : sec.kind === "changelog"
-                    ? "LOG"
-                    : sec.kind === "config"
-                      ? "CFG"
-                      : "MD";
-            return `<button type="button" class="nav-item${activeClass}" data-nav-section="${escapeHtml(
+            return `<button type="button" class="section-tab${activeClass}" data-nav-section="${escapeHtml(
               sec.id,
-            )}">
-              <span class="nav-kind">${kindBadge}</span>
-              <span class="nav-label">${escapeHtml(sec.title)}</span>
-              <span class="nav-count">${sec.files.length}</span>
-            </button>`;
+            )}">${escapeHtml(sec.title)}</button>`;
           })
-          .join("\n")
-      : `<div class="muted-empty nav-empty">Нет изменённых разделов.</div>`;
+          .join("\n")}
+      </nav>`
+    : "";
 
   const sectionsHtml =
-    sections.length > 0
-      ? sections.map((sec, idx) => renderSectionHtml(sec, idx === 0)).join("\n")
-      : `<div class="panel empty-diff-panel">
+    displaySections.length > 0
+      ? displaySections.map((sec, idx) => renderSectionHtml(sec, idx === 0)).join("\n")
+      : `<div class="surface empty-diff-panel">
           <p class="muted-empty">Нет неопубликованных изменений с момента <code>${escapeHtml(
             baseLabel,
           )}</code>.</p>
         </div>`;
 
-  const outgoingCount =
-    report.newChanges.length +
-    report.newAgentNodes.length +
-    (model.pendingComment ? 1 : 0) +
-    (model.pendingMention ? 1 : 0);
-
   const fileToSectionMap: Record<string, string> = {};
-  for (const sec of sections) {
+  for (const sec of displaySections) {
     for (const f of sec.files) {
       fileToSectionMap[f] = sec.id;
     }
@@ -1958,12 +2366,12 @@ export function renderReviewHtml(
           <div class="action-status" id="action-status">
             ${
               report.dlpPassed
-                ? `Готово к публикации: <strong>${report.filesChanged.length}</strong> файл(ов), <strong>+${report.addedLines} / -${report.removedLines}</strong>.`
-                : `Публикация заблокирована: устраните нарушения DLP/denylist перед деплоем.`
+                ? `Готово к публикации: ${report.filesChanged.length} ${filesWord} (+${report.addedLines} / -${report.removedLines})`
+                : `Публикация заблокирована: устраните нарушения DLP / denylist.`
             }
           </div>
           <div class="action-buttons" id="action-buttons">
-            <button type="button" class="btn btn-secondary" id="btn-open-reject">Вернуть агенту с замечанием</button>
+            <button type="button" class="btn btn-secondary" id="btn-open-reject">Вернуть агенту</button>
             <button type="button" class="btn btn-primary" id="btn-publish"${
               report.dlpPassed ? "" : " disabled"
             }>Опубликовать</button>
@@ -1981,7 +2389,7 @@ export function renderReviewHtml(
     : `<div class="action-bar action-bar-static">
         <div class="action-bar-inner">
           <div class="action-status">
-            <strong>OFFLINE SNAPSHOT</strong> — статический экран оценки публикации (без локального сервера). Для публикации одобрите задачу в вашем харнессе или выполните <code>agentroll deploy --yes</code>.
+            Статический снимок ревью. Для публикации одобрите задачу или выполните <code>agentroll deploy --yes</code>.
           </div>
         </div>
       </div>`;
@@ -1994,363 +2402,375 @@ export function renderReviewHtml(
   <title>Agentroll Review — ${escapeHtml(handleLabel)}</title>
   <style>
     :root {
-      --bg: #080b11;
-      --panel: #0f1521;
-      --panel-deep: #0b1019;
-      --panel-elev: #141d2e;
-      --border: #1e2a3d;
-      --border-strong: #2d3e59;
-      --text: #eaf1fb;
-      --text-muted: #8ea1bc;
-      --yellow: #fcee0a;
-      --cyan: #38e8ff;
-      --green: #22c55e;
-      --green-soft: rgba(34, 197, 94, 0.11);
-      --green-border: rgba(34, 197, 94, 0.45);
-      --amber: #f59e0b;
-      --amber-soft: rgba(245, 158, 11, 0.12);
-      --amber-border: rgba(245, 158, 11, 0.48);
-      --red: #ef4444;
-      --red-soft: rgba(239, 68, 68, 0.11);
-      --red-border: rgba(239, 68, 68, 0.48);
-      --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      --font-display: "Tektur", "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+      color-scheme: dark light;
+      --bg: #0e1116;
+      --surface: #151a21;
+      --surface-subtle: #11161d;
+      --surface-hover: #1b222c;
+      --border: #232a35;
+      --border-subtle: #1c222b;
+      --text: #e6edf3;
+      --text-secondary: #9aa4b2;
+      --text-muted: #6e7887;
+      --accent: #58a6ff;
+      --code-bg: rgba(110, 118, 129, 0.14);
+      --code-border: rgba(110, 118, 129, 0.24);
+      --ins-bg: rgba(46, 160, 67, 0.16);
+      --ins-block-bg: rgba(46, 160, 67, 0.08);
+      --ins-text: #7ee787;
+      --ins-border: rgba(46, 160, 67, 0.42);
+      --del-bg: rgba(248, 81, 73, 0.15);
+      --del-block-bg: rgba(248, 81, 73, 0.06);
+      --del-text: #ffa198;
+      --del-border: rgba(248, 81, 73, 0.38);
+      --warn-bg: rgba(210, 153, 34, 0.12);
+      --warn-text: #e3b341;
+      --warn-border: rgba(210, 153, 34, 0.34);
+      --danger-bg: rgba(248, 81, 73, 0.11);
+      --danger-text: #ff7b72;
+      --danger-border: rgba(248, 81, 73, 0.34);
+      --ok-text: #56d364;
+      --btn-primary-bg: #e6edf3;
+      --btn-primary-text: #0e1116;
+      --btn-primary-hover: #ffffff;
+      --bar-bg: rgba(14, 17, 22, 0.92);
+      --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "IBM Plex Sans", "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f8f9fb;
+        --surface: #ffffff;
+        --surface-subtle: #f3f5f8;
+        --surface-hover: #edf0f4;
+        --border: #e1e5ec;
+        --border-subtle: #eceff4;
+        --text: #161b22;
+        --text-secondary: #57606a;
+        --text-muted: #768390;
+        --accent: #0969da;
+        --code-bg: rgba(175, 184, 193, 0.2);
+        --code-border: rgba(175, 184, 193, 0.35);
+        --ins-bg: rgba(46, 160, 67, 0.16);
+        --ins-block-bg: rgba(46, 160, 67, 0.08);
+        --ins-text: #1a7f37;
+        --ins-border: rgba(46, 160, 67, 0.42);
+        --del-bg: rgba(207, 34, 46, 0.12);
+        --del-block-bg: rgba(207, 34, 46, 0.06);
+        --del-text: #cf222e;
+        --del-border: rgba(207, 34, 46, 0.35);
+        --warn-bg: rgba(154, 103, 0, 0.09);
+        --warn-text: #9a6700;
+        --warn-border: rgba(154, 103, 0, 0.3);
+        --danger-bg: rgba(207, 34, 46, 0.08);
+        --danger-text: #cf222e;
+        --danger-border: rgba(207, 34, 46, 0.3);
+        --ok-text: #1a7f37;
+        --btn-primary-bg: #161b22;
+        --btn-primary-text: #ffffff;
+        --btn-primary-hover: #2c3440;
+        --bar-bg: rgba(248, 249, 251, 0.94);
+      }
     }
     * { box-sizing: border-box; }
     html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); }
     body {
       font-family: var(--font-sans);
       font-size: 14.5px;
-      line-height: 1.62;
+      line-height: 1.65;
       min-height: 100vh;
-      padding-bottom: 112px;
-      background-color: var(--bg);
-      background-image:
-        linear-gradient(rgba(56, 232, 255, 0.016) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(56, 232, 255, 0.016) 1px, transparent 1px);
-      background-size: 36px 36px;
+      padding-bottom: 108px;
       -webkit-font-smoothing: antialiased;
     }
-    a { color: var(--cyan); text-decoration: none; }
+    a { color: var(--accent); text-decoration: none; }
     a:hover { text-decoration: underline; text-underline-offset: 3px; }
     code {
       font-family: var(--font-mono);
-      font-size: 0.87em;
-      background: rgba(56, 232, 255, 0.08);
-      border: 1px solid rgba(56, 232, 255, 0.18);
+      font-size: 0.85em;
+      background: var(--code-bg);
+      border: 1px solid var(--code-border);
       border-radius: 4px;
-      padding: 0.08em 0.36em;
-      color: #c7f7ff;
+      padding: 0.06em 0.34em;
+      color: var(--text);
       word-break: break-word;
     }
+    .is-hidden { display: none !important; }
     .shell {
-      max-width: 1220px;
+      max-width: 780px;
       margin: 0 auto;
-      padding: 0.9rem 1.25rem 2rem;
+      padding: 1.4rem 1.25rem 2.5rem;
       display: flex;
       flex-direction: column;
-      gap: 0.95rem;
+      gap: 1.15rem;
     }
-    .top-bar {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 0.5rem 0.85rem;
-      padding: 0.5rem 0.9rem;
-      background: var(--panel-deep);
-      border: 1px solid var(--border);
-      border-left: 3px solid var(--yellow);
-      border-radius: 5px;
-      font-family: var(--font-mono);
-      font-size: 12px;
-      color: var(--text-muted);
-    }
-    .top-bar-title {
-      color: var(--text);
-      font-weight: 700;
-      letter-spacing: 0.03em;
-    }
-    .top-bar-handle { color: var(--cyan); }
-    .top-bar-sep { color: #364761; }
-    .top-bar-right { margin-left: auto; display: flex; align-items: center; gap: 0.5rem; }
-    .panel {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 7px;
-      padding: 1.05rem 1.2rem;
-    }
-    .passport-panel {
-      border-top: 2px solid var(--yellow);
+    /* Compact single status strip */
+    .status-strip {
       display: flex;
       flex-direction: column;
-      gap: 0.95rem;
-    }
-    .traffic-grid {
-      display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 0.75rem;
-    }
-    .metric-card {
-      background: var(--panel-deep);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 0.75rem 0.9rem;
-      display: flex;
-      flex-direction: column;
-      gap: 0.2rem;
-    }
-    .metric-card.status-green { border-left: 4px solid var(--green); background: linear-gradient(90deg, rgba(34, 197, 94, 0.08), var(--panel-deep) 55%); }
-    .metric-card.status-amber { border-left: 4px solid var(--amber); background: linear-gradient(90deg, rgba(245, 158, 11, 0.09), var(--panel-deep) 55%); }
-    .metric-card.status-red { border-left: 4px solid var(--red); background: linear-gradient(90deg, rgba(239, 68, 68, 0.11), var(--panel-deep) 55%); }
-    .metric-label {
-      font-family: var(--font-mono);
-      font-size: 11px;
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-      color: var(--text-muted);
-    }
-    .metric-value {
-      font-family: var(--font-display);
-      font-size: 1.18rem;
-      font-weight: 800;
-      color: #fff;
-      display: flex;
-      align-items: baseline;
-      gap: 0.45rem;
-      flex-wrap: wrap;
-    }
-    .metric-sub { font-size: 12.5px; color: var(--text-muted); font-family: var(--font-mono); }
-    .diff-plus { color: var(--green); font-weight: 700; }
-    .diff-minus { color: #f87171; font-weight: 700; }
-    .badge {
-      display: inline-flex;
-      align-items: center;
       gap: 0.25rem;
-      padding: 0.14rem 0.5rem;
-      border-radius: 4px;
-      font-family: var(--font-mono);
-      font-size: 11px;
-      font-weight: 700;
-      letter-spacing: 0.04em;
-      white-space: nowrap;
+      padding-bottom: 0.9rem;
+      border-bottom: 1px solid var(--border);
     }
-    .badge-green { background: var(--green-soft); color: #86efac; border: 1px solid var(--green-border); }
-    .badge-amber { background: var(--amber-soft); color: #fcd34d; border: 1px solid var(--amber-border); }
-    .badge-red { background: var(--red-soft); color: #fca5a5; border: 1px solid var(--red-border); }
-    .badge-cyan { background: rgba(56, 232, 255, 0.1); color: var(--cyan); border: 1px solid rgba(56, 232, 255, 0.35); }
-    .badge-yellow { background: rgba(252, 238, 10, 0.12); color: var(--yellow); border: 1px solid rgba(252, 238, 10, 0.42); }
-    .badge-muted { background: rgba(142, 161, 188, 0.1); color: var(--text-muted); border: 1px solid var(--border-strong); }
-    .dlp-alert {
-      background: var(--red-soft);
-      border: 1px solid var(--red-border);
-      border-left: 4px solid var(--red);
-      border-radius: 6px;
-      padding: 0.8rem 0.95rem;
+    .status-strip-main {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.35rem 0.5rem;
+      font-size: 13.5px;
+      font-weight: 500;
     }
-    .dlp-alert.is-hidden { display: none; }
-    .dlp-alert-title { font-weight: 700; color: #fecaca; margin-bottom: 0.4rem; }
-    .dlp-findings-list { margin: 0; padding-left: 1.15rem; display: flex; flex-direction: column; gap: 0.3rem; font-size: 13px; }
-    .redacted-match { color: #fecaca; border-color: var(--red-border); background: rgba(239, 68, 68, 0.12); }
-    .passport-columns {
-      display: grid;
-      grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
-      gap: 0.95rem;
-    }
-    .subhead {
+    .status-handle { font-weight: 600; color: var(--text); }
+    .status-dot { color: var(--text-muted); }
+    .status-item { color: var(--text-secondary); }
+    .status-item.tone-ok { color: var(--ok-text); }
+    .status-item.tone-warn { color: var(--warn-text); }
+    .status-item.tone-danger { color: var(--danger-text); font-weight: 600; }
+    .status-stats { font-family: var(--font-mono); font-size: 12.5px; }
+    .diff-plus { color: var(--ins-text); }
+    .diff-minus { color: var(--del-text); }
+    .status-strip-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.2rem 0.45rem;
       font-family: var(--font-mono);
       font-size: 11.5px;
-      font-weight: 700;
+      color: var(--text-muted);
+    }
+    /* Surfaces */
+    .surface {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 1rem 1.15rem;
+    }
+    .passport-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 0.85rem;
+    }
+    .passport-row {
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+    }
+    .passport-row + .passport-row {
+      padding-top: 0.8rem;
+      border-top: 1px solid var(--border-subtle);
+    }
+    .row-label {
+      font-size: 11.5px;
+      font-weight: 600;
       text-transform: uppercase;
-      letter-spacing: 0.08em;
-      color: var(--yellow);
-      margin-bottom: 0.45rem;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
     }
     .summary-list {
       margin: 0;
       padding-left: 1.15rem;
       display: flex;
       flex-direction: column;
-      gap: 0.32rem;
+      gap: 0.28rem;
+      color: var(--text);
     }
-    .entities-grid { display: flex; flex-direction: column; gap: 0.5rem; }
-    .entity-group { display: flex; flex-direction: column; gap: 0.25rem; }
-    .entity-group-label {
-      font-family: var(--font-mono);
-      font-size: 11px;
-      color: var(--text-muted);
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
+    .summary-list li::marker { color: var(--text-muted); }
+    /* Flat neutral entity chips */
+    .entities-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+      align-items: center;
     }
-    .entity-chips { display: flex; flex-wrap: wrap; gap: 0.38rem; }
     .entity-chip {
       display: inline-flex;
       align-items: center;
-      gap: 0.38rem;
-      padding: 0.2rem 0.5rem;
-      border-radius: 5px;
+      gap: 0.3rem;
+      padding: 0.16rem 0.5rem;
+      border-radius: 999px;
       font-size: 12.5px;
-      background: var(--panel-elev);
-      border: 1px solid var(--border-strong);
-      color: var(--text);
+      line-height: 1.45;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      color: var(--text-secondary);
       max-width: 100%;
     }
-    .entity-chip.chip-people { border-color: rgba(252, 238, 10, 0.38); }
-    .entity-chip.chip-companies { border-color: rgba(245, 158, 11, 0.42); }
-    .entity-chip.chip-projects { border-color: rgba(56, 232, 255, 0.38); }
-    .entity-chip.chip-url { font-family: var(--font-mono); font-size: 11.5px; }
-    .chip-link { word-break: break-all; }
+    .entity-chip.chip-url {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+    }
+    .chip-link { word-break: break-all; color: var(--text-secondary); }
+    .chip-link:hover { color: var(--accent); }
     .chip-deny-btn {
       appearance: none;
-      border: 1px solid rgba(239, 68, 68, 0.45);
-      background: rgba(239, 68, 68, 0.12);
-      color: #fca5a5;
+      border: 1px solid var(--danger-border);
+      background: var(--danger-bg);
+      color: var(--danger-text);
       font-family: var(--font-mono);
       font-size: 10.5px;
-      font-weight: 700;
-      padding: 0.08rem 0.35rem;
-      border-radius: 4px;
+      font-weight: 500;
+      padding: 0.04rem 0.34rem;
+      border-radius: 999px;
       cursor: pointer;
-      transition: background 120ms ease, color 120ms ease;
+      white-space: nowrap;
+      transition: opacity 120ms ease, max-width 150ms ease, padding 150ms ease;
     }
-    .chip-deny-btn:hover { background: rgba(239, 68, 68, 0.26); color: #fff; }
+    @media (hover: hover) {
+      .chip-deny-btn {
+        opacity: 0;
+        max-width: 0;
+        padding-left: 0;
+        padding-right: 0;
+        border-width: 0;
+        overflow: hidden;
+        margin-left: -0.3rem;
+      }
+      .entity-chip:hover .chip-deny-btn,
+      .entity-chip:focus-within .chip-deny-btn,
+      .chip-deny-btn.is-added {
+        opacity: 1;
+        max-width: 110px;
+        padding-left: 0.34rem;
+        padding-right: 0.34rem;
+        border-width: 1px;
+        margin-left: 0;
+      }
+    }
+    .chip-deny-btn:hover { background: var(--del-bg); }
     .chip-deny-btn.is-added {
-      border-color: var(--red);
-      background: var(--red);
-      color: #fff;
+      background: var(--danger-bg);
+      color: var(--danger-text);
       cursor: default;
     }
-    .flags-block { border-top: 1px solid var(--border); padding-top: 0.8rem; }
-    .flags-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 0.55rem; }
-    .flag-item {
-      background: var(--panel-deep);
-      border: 1px solid var(--border-strong);
-      border-radius: 6px;
-      padding: 0.6rem 0.75rem;
+    /* DLP alert */
+    .dlp-alert {
+      background: var(--danger-bg);
+      border: 1px solid var(--danger-border);
+      border-radius: 8px;
+      padding: 0.85rem 1rem;
+    }
+    .dlp-alert-title { font-weight: 600; color: var(--danger-text); margin-bottom: 0.4rem; font-size: 13.5px; }
+    .dlp-findings-list { margin: 0; padding-left: 1.15rem; display: flex; flex-direction: column; gap: 0.3rem; font-size: 13px; }
+    .redacted-match { color: var(--danger-text); border-color: var(--danger-border); background: var(--danger-bg); }
+    /* Risk flags */
+    .flags-block {
+      padding-top: 0.8rem;
+      border-top: 1px solid var(--border-subtle);
       display: flex;
       flex-direction: column;
-      gap: 0.28rem;
+      gap: 0.5rem;
     }
-    .flag-item.is-clickable { cursor: pointer; transition: border-color 120ms ease, transform 120ms ease; }
-    .flag-item.is-clickable:hover { border-color: var(--yellow); transform: translateY(-1px); }
+    .flags-list { display: flex; flex-direction: column; gap: 0.45rem; }
+    .flag-item {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 0.55rem 0.75rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.22rem;
+    }
+    .flag-item.is-clickable { cursor: pointer; transition: border-color 120ms ease, background 120ms ease; }
+    .flag-item.is-clickable:hover { border-color: var(--text-muted); background: var(--surface-hover); }
     .flag-head { display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; }
-    .flag-jump-hint { margin-left: auto; font-family: var(--font-mono); font-size: 11px; color: var(--cyan); }
+    .flag-sev {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      padding: 0.05rem 0.38rem;
+      border-radius: 4px;
+    }
+    .flag-sev.sev-high { background: var(--danger-bg); color: var(--danger-text); border: 1px solid var(--danger-border); }
+    .flag-sev.sev-medium { background: var(--warn-bg); color: var(--warn-text); border: 1px solid var(--warn-border); }
+    .flag-sev.sev-low { background: var(--code-bg); color: var(--text-muted); border: 1px solid var(--border); }
+    .flag-file { font-size: 12px; color: var(--text-secondary); }
+    .flag-jump-hint { margin-left: auto; font-family: var(--font-mono); font-size: 12px; color: var(--text-muted); }
     .flag-reason { font-size: 13.5px; color: var(--text); }
     .flag-excerpt {
       font-family: var(--font-mono);
       font-size: 12px;
       color: var(--text-muted);
-      border-left: 2px solid var(--border-strong);
+      border-left: 2px solid var(--border);
       padding-left: 0.55rem;
+      margin-top: 0.1rem;
     }
-    .workspace {
-      display: grid;
-      grid-template-columns: 260px minmax(0, 1fr);
-      gap: 0.95rem;
-      align-items: start;
-    }
-    .sidebar {
-      position: sticky;
-      top: 0.9rem;
-      display: flex;
-      flex-direction: column;
-      gap: 0.55rem;
-    }
-    .nav-list { display: flex; flex-direction: column; gap: 0.35rem; }
-    .nav-item {
-      width: 100%;
-      text-align: left;
-      appearance: none;
-      background: var(--panel-deep);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 0.52rem 0.65rem;
-      color: var(--text);
-      font-family: var(--font-sans);
-      font-size: 13.5px;
-      display: flex;
-      align-items: center;
-      gap: 0.5rem;
+    .low-flags-details { font-size: 13px; color: var(--text-secondary); }
+    .low-flags-summary {
       cursor: pointer;
-      transition: border-color 120ms ease, background 120ms ease;
-    }
-    .nav-item:hover { border-color: rgba(56, 232, 255, 0.45); background: var(--panel-elev); }
-    .nav-item.is-active {
-      border-color: var(--yellow);
-      border-left: 3px solid var(--yellow);
-      background: rgba(252, 238, 10, 0.07);
-    }
-    .nav-kind {
-      font-family: var(--font-mono);
-      font-size: 10px;
-      font-weight: 700;
-      color: var(--cyan);
-      background: rgba(56, 232, 255, 0.1);
-      padding: 0.1rem 0.32rem;
-      border-radius: 3px;
-      flex-shrink: 0;
-    }
-    .nav-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
-    .nav-count { font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); }
-    .nav-outgoing-link {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 0.5rem 0.65rem;
-      border: 1px dashed var(--border-strong);
-      border-radius: 6px;
-      font-size: 12.5px;
+      user-select: none;
       color: var(--text-muted);
-      background: var(--panel-deep);
+      font-size: 12.5px;
+      padding: 0.15rem 0;
     }
-    .nav-outgoing-link:hover { color: var(--yellow); border-color: var(--yellow); text-decoration: none; }
-    .main-column { display: flex; flex-direction: column; gap: 0.9rem; min-width: 0; }
-    .tab-bar {
+    .low-flags-summary:hover { color: var(--text-secondary); }
+    .low-flags-list { margin-top: 0.45rem; }
+    /* Controls bar: horizontal section tabs + view switcher */
+    .controls-bar {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 0.75rem;
       flex-wrap: wrap;
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 7px;
-      padding: 0.45rem 0.6rem;
     }
-    .tabs { display: flex; gap: 0.4rem; flex-wrap: wrap; }
-    .tab-btn {
+    .section-tabs {
+      display: flex;
+      align-items: center;
+      gap: 0.25rem;
+      flex-wrap: wrap;
+    }
+    .section-tab {
       appearance: none;
       background: transparent;
       border: 1px solid transparent;
-      color: var(--text-muted);
+      color: var(--text-secondary);
       font-family: var(--font-sans);
-      font-size: 13.5px;
-      font-weight: 600;
-      padding: 0.42rem 0.8rem;
+      font-size: 13px;
+      font-weight: 500;
+      padding: 0.34rem 0.68rem;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+    }
+    .section-tab:hover { color: var(--text); background: var(--surface-hover); }
+    .section-tab.is-active {
+      background: var(--surface);
+      border-color: var(--border);
+      color: var(--text);
+    }
+    .view-tabs {
+      margin-left: auto;
+      display: inline-flex;
+      padding: 2px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      gap: 2px;
+    }
+    .tab-btn {
+      appearance: none;
+      background: transparent;
+      border: none;
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 0.3rem 0.7rem;
       border-radius: 5px;
       cursor: pointer;
-      transition: all 120ms ease;
+      transition: background 120ms ease, color 120ms ease;
     }
-    .tab-btn:hover { color: var(--text); background: var(--panel-elev); }
+    .tab-btn:hover { color: var(--text); }
     .tab-btn.is-active {
-      background: rgba(252, 238, 10, 0.12);
-      border-color: rgba(252, 238, 10, 0.5);
-      color: var(--yellow);
+      background: var(--surface);
+      color: var(--text);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
     }
-    .legend {
-      display: flex;
-      align-items: center;
-      gap: 0.75rem;
-      font-family: var(--font-mono);
-      font-size: 11px;
-      color: var(--text-muted);
-    }
-    .legend-dot { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 0.3rem; vertical-align: -1px; }
-    .legend-added { background: var(--green); }
-    .legend-removed { background: var(--red); opacity: 0.7; }
     body[data-view-mode="diff"] .view-clean { display: none; }
     body[data-view-mode="clean"] .view-diff { display: none; }
-    body[data-view-mode="clean"] .legend { opacity: 0.35; }
-    .review-section { display: none; flex-direction: column; gap: 0.85rem; }
+    /* Main single-column stream */
+    .main-column { display: flex; flex-direction: column; gap: 1.15rem; min-width: 0; }
+    .review-section { display: none; flex-direction: column; gap: 0.9rem; }
     .review-section.is-active { display: flex; }
     .section-banner {
       display: flex;
@@ -2358,77 +2778,127 @@ export function renderReviewHtml(
       justify-content: space-between;
       gap: 0.65rem;
       flex-wrap: wrap;
-      padding: 0.1rem 0.2rem;
     }
-    .section-banner-title { font-family: var(--font-display); font-size: 1.25rem; font-weight: 800; color: #fff; }
+    .section-banner-title { margin: 0; font-size: 1.2rem; font-weight: 650; letter-spacing: -0.015em; color: var(--text); }
     .section-banner-sub { font-size: 12.5px; color: var(--text-muted); }
     .mono-dim { font-family: var(--font-mono); font-size: 12px; color: var(--text-muted); }
+    /* File cards */
     .file-card {
-      background: var(--panel);
+      background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 7px;
+      border-radius: 8px;
       overflow: hidden;
-      transition: box-shadow 200ms ease, border-color 200ms ease;
+      transition: border-color 180ms ease, box-shadow 180ms ease;
     }
     .file-card.flash-highlight {
-      border-color: var(--yellow);
-      box-shadow: 0 0 0 2px rgba(252, 238, 10, 0.35);
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px rgba(88, 166, 255, 0.25);
     }
     .file-card-head {
       display: flex;
       align-items: center;
       gap: 0.55rem;
       flex-wrap: wrap;
-      padding: 0.58rem 0.95rem;
-      background: var(--panel-deep);
+      padding: 0.5rem 0.95rem;
+      background: var(--surface-subtle);
       border-bottom: 1px solid var(--border);
     }
-    .file-path { font-family: var(--font-mono); font-size: 12.5px; font-weight: 700; color: var(--cyan); }
-    .file-role { font-size: 12px; color: var(--text-muted); margin-right: auto; }
-    .md-content { padding: 0.95rem 1.15rem; display: flex; flex-direction: column; gap: 0.55rem; }
+    .file-path { font-family: var(--font-mono); font-size: 12px; font-weight: 500; color: var(--text-secondary); }
+    .file-role { font-size: 12px; color: var(--text-muted); margin-left: auto; }
+    .file-status { font-family: var(--font-mono); font-size: 11px; margin-left: auto; }
+    .file-status-added { color: var(--ins-text); }
+    .file-status-removed { color: var(--del-text); }
+    /* Markdown content & diffs */
+    .md-content { padding: 1.05rem 1.25rem; display: flex; flex-direction: column; gap: 0.55rem; }
     .diff-block {
-      border-radius: 4px;
-      padding: 0.24rem 0.65rem;
-      margin: 0 -0.35rem;
+      border-radius: 5px;
+      padding: 0.22rem 0.65rem;
+      margin: 0 -0.45rem;
+      border-left: 2px solid transparent;
     }
     .diff-block.diff-added {
-      border-left: 3px solid var(--green);
-      background: var(--green-soft);
+      border-left-color: var(--ins-border);
+      background: var(--ins-block-bg);
     }
     .diff-block.diff-removed {
-      border-left: 3px solid rgba(239, 68, 68, 0.55);
-      background: rgba(239, 68, 68, 0.06);
-      color: #9ca8bc;
+      border-left-color: var(--del-border);
+      background: var(--del-block-bg);
+      color: var(--text-muted);
       text-decoration: line-through;
-      text-decoration-color: rgba(248, 113, 113, 0.65);
-      opacity: 0.78;
+      text-decoration-color: var(--del-border);
     }
-    .diff-block.diff-removed a { color: #9ca8bc; }
-    .diff-block.diff-unchanged { border-left: 3px solid transparent; }
-    .md-h { margin: 0.35rem 0 0.15rem; font-family: var(--font-display); color: #f6faff; line-height: 1.25; }
-    .md-h1 { font-size: 1.4rem; }
-    .md-h2 { font-size: 1.18rem; color: #e2edff; }
-    .md-h3 { font-size: 1.03rem; color: var(--cyan); }
-    .md-p { margin: 0.12rem 0; }
-    .md-li { display: flex; gap: 0.5rem; align-items: flex-start; margin: 0.08rem 0; }
-    .md-li-marker { color: var(--yellow); font-family: var(--font-mono); font-weight: 700; min-width: 1.1rem; }
+    .diff-block.diff-removed a { color: var(--text-muted); }
+    .diff-block.diff-modified {
+      border-left-color: var(--border);
+      background: transparent;
+    }
+    .diff-block.diff-unchanged { color: var(--text-secondary); }
+    /* Word-level inline highlights */
+    ins.wd-ins {
+      text-decoration: none;
+      background: var(--ins-bg);
+      color: var(--ins-text);
+      border-radius: 3px;
+      padding: 0.03em 0.14em;
+    }
+    del.wd-del {
+      text-decoration: line-through;
+      text-decoration-color: var(--del-border);
+      background: var(--del-bg);
+      color: var(--del-text);
+      border-radius: 3px;
+      padding: 0.03em 0.14em;
+    }
+    /* Folded unchanged context */
+    .diff-folded-group {
+      margin: 0.15rem 0;
+    }
+    .diff-fold-toggle {
+      width: 100%;
+      appearance: none;
+      background: var(--surface-subtle);
+      border: 1px dashed var(--border);
+      border-radius: 6px;
+      padding: 0.36rem 0.75rem;
+      color: var(--text-muted);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      text-align: center;
+      cursor: pointer;
+      transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+    }
+    .diff-fold-toggle:hover {
+      background: var(--surface-hover);
+      color: var(--text-secondary);
+      border-color: var(--text-muted);
+    }
+    .diff-folded-content {
+      display: flex;
+      flex-direction: column;
+      gap: 0.55rem;
+    }
+    /* Typography inside markdown */
+    .md-h { margin: 0.45rem 0 0.15rem; font-weight: 650; letter-spacing: -0.015em; color: var(--text); line-height: 1.3; }
+    .md-h1 { font-size: 1.32rem; }
+    .md-h2 { font-size: 1.12rem; }
+    .md-h3 { font-size: 1rem; color: var(--text); }
+    .md-p { margin: 0.1rem 0; }
+    .md-li { display: flex; gap: 0.5rem; align-items: flex-start; margin: 0.06rem 0; }
+    .md-li-marker { color: var(--text-muted); font-family: var(--font-mono); min-width: 1rem; }
     .md-li-body { flex: 1; min-width: 0; }
     .md-quote {
       margin: 0.15rem 0;
-      padding: 0.4rem 0.8rem;
-      border-left: 3px solid var(--cyan);
-      background: rgba(56, 232, 255, 0.05);
-      color: #cfe0f5;
-      border-radius: 0 4px 4px 0;
+      padding: 0.35rem 0.85rem;
+      border-left: 2px solid var(--border);
+      color: var(--text-secondary);
     }
-    .md-code-wrap { margin: 0.2rem 0; border: 1px solid var(--border); border-radius: 5px; overflow: hidden; background: #070a10; }
+    .md-code-wrap { margin: 0.2rem 0; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; background: var(--surface-subtle); }
     .md-code-lang {
       font-family: var(--font-mono);
       font-size: 10.5px;
       color: var(--text-muted);
-      padding: 0.18rem 0.6rem;
+      padding: 0.18rem 0.65rem;
       border-bottom: 1px solid var(--border);
-      background: rgba(255, 255, 255, 0.02);
     }
     .md-pre {
       margin: 0;
@@ -2437,117 +2907,127 @@ export function renderReviewHtml(
       font-family: var(--font-mono);
       font-size: 12.5px;
       line-height: 1.5;
-      color: #dbeafe;
-      background: #070a10;
+      color: var(--text);
+      background: var(--surface-subtle);
     }
     .md-pre code { background: none; border: none; padding: 0; color: inherit; font-size: inherit; }
-    .md-hr { border: none; border-top: 1px solid var(--border-strong); margin: 0.4rem 0; }
+    .md-hr { border: none; border-top: 1px solid var(--border); margin: 0.45rem 0; }
     .md-table-wrap { overflow-x: auto; }
     .md-table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
     .md-table th, .md-table td { border: 1px solid var(--border); padding: 0.42rem 0.65rem; text-align: left; }
-    .md-table th { background: var(--panel-deep); color: var(--cyan); font-family: var(--font-mono); font-size: 12px; }
+    .md-table th { background: var(--surface-subtle); color: var(--text-secondary); font-weight: 600; font-size: 12.5px; }
     .md-img-placeholder { font-family: var(--font-mono); font-size: 12px; color: var(--text-muted); }
-    .l0-card { padding: 0.95rem 1.15rem; display: flex; flex-direction: column; gap: 0.55rem; }
-    .l0-card-new { background: linear-gradient(90deg, rgba(34, 197, 94, 0.06), transparent 45%); }
-    .l0-header { display: flex; align-items: center; gap: 0.55rem; flex-wrap: wrap; }
+    /* L0 meta card */
+    .l0-card { padding: 1rem 1.25rem; display: flex; flex-direction: column; gap: 0.55rem; }
+    .l0-card-new { background: var(--ins-block-bg); }
+    .l0-card-removed { background: var(--del-block-bg); }
+    .l0-header { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
     .l0-updated { margin-left: auto; }
-    .l0-title { margin: 0.1rem 0; font-size: 1.18rem; font-family: var(--font-display); color: #fff; }
-    .l0-brief { margin: 0; color: #dce7f7; }
-    .l0-brief-old { margin: 0.25rem 0 0; font-size: 13px; color: #9ca8bc; text-decoration: line-through; }
+    .l0-title { margin: 0.05rem 0; font-size: 1.12rem; font-weight: 650; color: var(--text); }
+    .l0-brief { margin: 0; color: var(--text); }
+    .l0-brief-old { margin: 0.2rem 0 0; font-size: 13px; color: var(--text-muted); text-decoration: line-through; }
     .meta-row { display: flex; gap: 0.65rem; align-items: baseline; flex-wrap: wrap; }
-    .meta-label { font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); text-transform: uppercase; min-width: 72px; }
-    .pill-wrap { display: flex; flex-wrap: wrap; gap: 0.32rem; }
+    .meta-label { font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); text-transform: uppercase; min-width: 68px; }
+    .meta-kind-tag { font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); padding: 0.06rem 0.36rem; border-radius: 4px; background: var(--surface-subtle); border: 1px solid var(--border); }
+    .pill-wrap { display: flex; flex-wrap: wrap; gap: 0.3rem; }
     .tag-pill {
       font-family: var(--font-mono);
       font-size: 11.5px;
-      padding: 0.1rem 0.45rem;
+      padding: 0.08rem 0.44rem;
       border-radius: 4px;
-      background: var(--panel-deep);
-      border: 1px solid var(--border-strong);
-      color: var(--text);
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      color: var(--text-secondary);
     }
-    .tag-pill.tag-added { border-color: var(--green-border); background: var(--green-soft); color: #86efac; }
-    .tag-pill.tag-removed { border-color: var(--red-border); background: var(--red-soft); color: #fca5a5; text-decoration: line-through; }
+    .tag-pill.tag-added { border-color: var(--ins-border); background: var(--ins-bg); color: var(--ins-text); }
+    .tag-pill.tag-removed { border-color: var(--del-border); background: var(--del-bg); color: var(--del-text); text-decoration: line-through; }
     .meta-artifacts { margin: 0; padding-left: 1.1rem; display: flex; flex-direction: column; gap: 0.25rem; }
     .muted-meta { font-size: 12px; color: var(--text-muted); }
-    .muted-empty { color: var(--text-muted); font-size: 13.5px; margin: 0.2rem 0; }
-    .chapters-stack { display: flex; flex-direction: column; gap: 0.6rem; }
-    .subsection-title {
-      font-family: var(--font-mono);
-      font-size: 11.5px;
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-      color: var(--text-muted);
-      padding: 0 0.2rem;
-    }
+    .muted-empty { color: var(--text-muted); font-size: 13.5px; margin: 0.15rem 0; }
+    /* L2 Chapters */
+    .chapters-stack { display: flex; flex-direction: column; gap: 0.65rem; }
     .chapter-summary { list-style: none; cursor: pointer; }
     .chapter-summary::-webkit-details-marker { display: none; }
-    .chapter-caret { font-family: var(--font-mono); color: var(--yellow); transition: transform 120ms ease; display: inline-block; }
+    .chapter-caret { font-family: var(--font-mono); color: var(--text-muted); transition: transform 120ms ease; display: inline-block; }
     .chapter-details[open] .chapter-caret { transform: rotate(90deg); }
     .chapter-body { border-top: 1px solid var(--border); }
-    .struct-stack { padding: 0.85rem 1rem; display: flex; flex-direction: column; gap: 0.55rem; }
+    .unchanged-chapters-fold {
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 0.45rem 0.85rem;
+      background: var(--surface-subtle);
+    }
+    .unchanged-chapters-summary {
+      cursor: pointer;
+      font-size: 12.5px;
+      color: var(--text-muted);
+      user-select: none;
+    }
+    .unchanged-chapters-summary:hover { color: var(--text-secondary); }
+    .unchanged-chapters-body { margin-top: 0.65rem; }
+    /* Structured sections (links, changelog, config) */
+    .struct-stack { padding: 0.85rem 1.05rem; display: flex; flex-direction: column; gap: 0.5rem; }
     .struct-card {
-      background: var(--panel-deep);
+      background: var(--surface-subtle);
       border: 1px solid var(--border);
       border-radius: 6px;
-      padding: 0.65rem 0.85rem;
+      padding: 0.6rem 0.8rem;
       display: flex;
       flex-direction: column;
-      gap: 0.3rem;
+      gap: 0.28rem;
     }
     .link-row-head, .chg-head { display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; }
     .link-url { font-family: var(--font-mono); font-size: 12.5px; word-break: break-all; }
     .link-note, .chg-summary { font-size: 13.5px; color: var(--text); }
     .chg-ts { margin-left: auto; }
-    .cfg-key { font-family: var(--font-mono); font-weight: 700; color: var(--cyan); display: flex; align-items: center; gap: 0.5rem; }
-    .cfg-before { opacity: 0.65; text-decoration: line-through; border-left: 2px solid var(--red); }
+    .cfg-key { font-family: var(--font-mono); font-weight: 600; color: var(--text); display: flex; align-items: center; gap: 0.5rem; }
+    .cfg-before { opacity: 0.65; text-decoration: line-through; border-left: 2px solid var(--del-border); }
+    /* DLP blocked file box */
     .dlp-file-blocked {
       margin: 0.85rem 1rem;
       padding: 0.8rem 0.95rem;
-      background: var(--red-soft);
-      border: 1px solid var(--red-border);
+      background: var(--danger-bg);
+      border: 1px solid var(--danger-border);
       border-radius: 6px;
     }
-    .dlp-file-blocked-title { font-weight: 700; color: #fecaca; margin-bottom: 0.25rem; }
-    .dlp-file-blocked-note { margin: 0 0 0.5rem; font-size: 13px; color: #fca5a5; }
-    .outgoing-panel { display: flex; flex-direction: column; gap: 0.75rem; border-left: 3px solid var(--cyan); }
-    .panel-head { display: flex; align-items: center; gap: 0.55rem; }
-    .panel-title { margin: 0; font-family: var(--font-display); font-size: 1.05rem; color: #fff; }
-    .outgoing-group { display: flex; flex-direction: column; gap: 0.35rem; }
-    .outgoing-group-title { font-size: 13px; font-weight: 700; color: #dce7f7; display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
-    .outgoing-list { margin: 0; padding-left: 1.15rem; display: flex; flex-direction: column; gap: 0.25rem; font-size: 13.5px; }
+    .dlp-file-blocked-title { font-weight: 600; color: var(--danger-text); margin-bottom: 0.25rem; }
+    .dlp-file-blocked-note { margin: 0 0 0.5rem; font-size: 13px; color: var(--text-secondary); }
+    /* Outgoing panel */
+    .outgoing-panel { display: flex; flex-direction: column; gap: 0.7rem; }
+    .panel-head { display: flex; align-items: center; gap: 0.5rem; }
+    .panel-title { margin: 0; font-size: 14px; font-weight: 600; color: var(--text); }
+    .outgoing-group { display: flex; flex-direction: column; gap: 0.3rem; }
+    .outgoing-group-title { font-size: 13px; font-weight: 500; color: var(--text-secondary); display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; }
+    .outgoing-list { margin: 0; padding-left: 1.15rem; display: flex; flex-direction: column; gap: 0.22rem; font-size: 13.5px; }
     .outgoing-action-card {
-      background: var(--panel-deep);
-      border: 1px solid var(--amber-border);
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
       border-radius: 6px;
-      padding: 0.7rem 0.85rem;
+      padding: 0.65rem 0.85rem;
     }
-    .outgoing-meta { display: flex; flex-wrap: wrap; gap: 0.45rem 1rem; font-size: 13px; color: var(--text-muted); }
-    .outgoing-meta strong { color: var(--text); }
+    .outgoing-meta { display: flex; flex-wrap: wrap; gap: 0.35rem 0.85rem; font-size: 12.5px; color: var(--text-muted); }
     .outgoing-quote {
       margin: 0.3rem 0 0;
-      padding: 0.55rem 0.75rem;
-      background: rgba(255, 255, 255, 0.03);
-      border-left: 3px solid var(--amber);
-      border-radius: 0 4px 4px 0;
+      padding: 0.45rem 0.7rem;
+      border-left: 2px solid var(--border);
       white-space: pre-wrap;
       font-size: 13.5px;
       color: var(--text);
     }
+    /* Bottom action bar */
     .action-bar {
       position: fixed;
       left: 0;
       right: 0;
       bottom: 0;
       z-index: 40;
-      background: rgba(11, 16, 25, 0.96);
-      backdrop-filter: blur(8px);
-      border-top: 1px solid var(--border-strong);
-      box-shadow: 0 -8px 28px rgba(0, 0, 0, 0.45);
-      padding: 0.75rem 1.25rem;
+      background: var(--bar-bg);
+      backdrop-filter: blur(10px);
+      border-top: 1px solid var(--border);
+      padding: 0.7rem 1.25rem;
     }
     .action-bar-inner {
-      max-width: 1220px;
+      max-width: 780px;
       margin: 0 auto;
       display: flex;
       align-items: center;
@@ -2555,172 +3035,118 @@ export function renderReviewHtml(
       gap: 0.85rem;
       flex-wrap: wrap;
     }
-    .action-status { font-size: 13.5px; color: var(--text-muted); }
-    .action-status strong { color: var(--text); }
-    .action-buttons { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
+    .action-status { font-size: 13px; color: var(--text-secondary); }
+    .action-buttons { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
     .btn {
       appearance: none;
       border-radius: 6px;
       font-family: var(--font-sans);
-      font-size: 13.5px;
-      font-weight: 700;
-      padding: 0.55rem 1.05rem;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 0.48rem 0.95rem;
       cursor: pointer;
-      transition: all 120ms ease;
+      transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
     }
-    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn:disabled { opacity: 0.4; cursor: not-allowed; }
     .btn-primary {
-      background: var(--yellow);
-      color: #07090d;
-      border: 1px solid var(--yellow);
+      background: var(--btn-primary-bg);
+      color: var(--btn-primary-text);
+      border: 1px solid transparent;
     }
-    .btn-primary:hover:not(:disabled) { background: #fff44f; box-shadow: 0 0 18px rgba(252, 238, 10, 0.25); }
+    .btn-primary:hover:not(:disabled) { background: var(--btn-primary-hover); }
     .btn-secondary {
-      background: var(--panel-elev);
+      background: var(--surface);
       color: var(--text);
-      border: 1px solid var(--border-strong);
-    }
-    .btn-secondary:hover:not(:disabled) { border-color: var(--cyan); color: var(--cyan); }
-    .btn-danger {
-      background: var(--red);
-      color: #fff;
-      border: 1px solid var(--red);
-    }
-    .btn-danger:hover:not(:disabled) { background: #dc2626; }
-    .btn-ghost {
-      background: transparent;
-      color: var(--text-muted);
       border: 1px solid var(--border);
     }
-    .btn-ghost:hover:not(:disabled) { color: var(--text); border-color: var(--border-strong); }
+    .btn-secondary:hover:not(:disabled) { background: var(--surface-hover); border-color: var(--text-muted); }
+    .btn-danger {
+      background: var(--del-text);
+      color: #fff;
+      border: 1px solid transparent;
+    }
+    .btn-danger:hover:not(:disabled) { opacity: 0.9; }
+    .btn-ghost {
+      background: transparent;
+      color: var(--text-secondary);
+      border: 1px solid var(--border);
+    }
+    .btn-ghost:hover:not(:disabled) { color: var(--text); border-color: var(--text-muted); }
     .reject-drawer {
-      max-width: 1220px;
-      margin: 0.7rem auto 0;
-      padding-top: 0.7rem;
+      max-width: 780px;
+      margin: 0.65rem auto 0;
+      padding-top: 0.65rem;
       border-top: 1px solid var(--border);
       display: flex;
       flex-direction: column;
       gap: 0.45rem;
     }
-    .reject-drawer.is-hidden { display: none; }
-    .reject-label { font-size: 13px; font-weight: 600; color: var(--text); }
+    .reject-label { font-size: 12.5px; font-weight: 500; color: var(--text-secondary); }
     .reject-textarea {
       width: 100%;
-      background: #070a10;
-      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      border: 1px solid var(--border);
       border-radius: 6px;
       color: var(--text);
       font-family: var(--font-sans);
-      font-size: 14px;
-      padding: 0.6rem 0.75rem;
+      font-size: 13.5px;
+      padding: 0.55rem 0.7rem;
       resize: vertical;
     }
-    .reject-textarea:focus { outline: none; border-color: var(--yellow); }
-    .reject-actions { display: flex; justify-content: flex-end; gap: 0.5rem; }
-    @media (max-width: 900px) {
-      .traffic-grid, .passport-columns, .workspace { grid-template-columns: 1fr; }
-      .sidebar { position: static; }
-    }
+    .reject-textarea:focus { outline: none; border-color: var(--accent); }
+    .reject-actions { display: flex; justify-content: flex-end; gap: 0.45rem; }
   </style>
 </head>
 <body data-view-mode="diff">
   <div class="shell">
-    <header class="top-bar">
-      <span class="badge ${isLive ? "badge-green" : "badge-cyan"}">${
-        isLive ? "LIVE REVIEW // 127.0.0.1" : "OFFLINE SNAPSHOT"
-      }</span>
-      <span class="top-bar-title">AGENTROLL REVIEW</span>
-      <span class="top-bar-sep">//</span>
-      <span class="top-bar-handle">${escapeHtml(handleLabel)}${escapeHtml(nodeName)}</span>
-      <span class="top-bar-right">
-        <span>base: ${escapeHtml(baseLabel)} → ${escapeHtml(headLabel)}</span>
-      </span>
+    <header class="status-strip" id="status-strip">
+      <div class="status-strip-main">
+        <span class="status-handle">${escapeHtml(handleLabel)}</span>
+        <span class="status-dot" aria-hidden="true">·</span>
+        <span class="status-item ${dlpTone}" id="dlp-status">${escapeHtml(dlpSummaryText)}</span>
+        <span class="status-dot" aria-hidden="true">·</span>
+        <span class="status-item ${verdictTone}" id="verdict-status">Аудит: ${escapeHtml(effectiveVerdict)}</span>
+        <span class="status-dot" aria-hidden="true">·</span>
+        <span class="status-item status-stats">${report.filesChanged.length} ${filesWord} (<span class="diff-plus">+${report.addedLines}</span> / <span class="diff-minus">-${report.removedLines}</span>)</span>
+      </div>
+      <div class="status-strip-meta">
+        <span>${escapeHtml(baseLabel)} → ${escapeHtml(headLabel)}</span>
+        <span class="status-dot" aria-hidden="true">·</span>
+        <span>${escapeHtml(auditModeCaption)}</span>
+        ${
+          isLive
+            ? `<span class="status-dot" aria-hidden="true">·</span><span>live · 127.0.0.1</span>`
+            : `<span class="status-dot" aria-hidden="true">·</span><span>offline snapshot</span>`
+        }
+      </div>
     </header>
 
-    <section class="panel passport-panel" id="passport-panel">
-      <div class="traffic-grid">
-        <div class="metric-card ${dlpClass}" id="card-dlp">
-          <span class="metric-label">DLP + .agentroll/denylist.txt (0 токенов)</span>
-          <div class="metric-value" id="dlp-value">${
-            report.dlpPassed ? "CLEAN" : `BLOCKED (${report.dlpFindings.length})`
-          }</div>
-          <div class="metric-sub" id="dlp-sub">${report.dlpFilesScanned} файлов проверено · ${
-            model.denylistTermsCount
-          } стоп-слов</div>
-        </div>
-        <div class="metric-card">
-          <span class="metric-label">Объём изменений от base</span>
-          <div class="metric-value">
-            <span>${report.filesChanged.length} файл(ов)</span>
-            <span class="diff-plus">+${report.addedLines}</span>
-            <span class="diff-minus">-${report.removedLines}</span>
-          </div>
-          <div class="metric-sub">${
-            report.changedSlugs.length > 0
-              ? `slugs: ${escapeHtml(report.changedSlugs.join(", "))}`
-              : "без изменений в kb/"
-          }</div>
-        </div>
-        <div class="metric-card ${verdictClass}" id="card-verdict">
-          <span class="metric-label">Вердикт аудита</span>
-          <div class="metric-value" id="verdict-value">${escapeHtml(effectiveVerdict)}</div>
-          <div class="metric-sub">${
-            report.mode === "llm"
-              ? `0-tools LLM${report.modelLabel ? ` (${escapeHtml(report.modelLabel)})` : ""}`
-              : `детерминированный${
-                  report.llmSkippedReason ? ` (${escapeHtml(report.llmSkippedReason)})` : ""
-                }`
-          }</div>
-        </div>
+    ${dlpFindingsHtml}
+
+    <section class="surface passport-panel" id="passport-panel">
+      <div class="passport-row">
+        <span class="row-label">Суть изменений</span>
+        ${summaryHtml}
       </div>
-
-      ${dlpFindingsHtml}
-
-      <div class="passport-columns">
-        <div>
-          <div class="subhead">Суть изменений</div>
-          ${summaryHtml}
-        </div>
-        <div>
-          <div class="subhead">Новые сущности в диффе</div>
-          ${entitiesHtml}
-        </div>
-      </div>
-
+      ${entitiesSectionHtml}
       ${flagsHtml}
     </section>
 
-    <div class="workspace">
-      <aside class="sidebar">
-        <div class="subhead">Изменённые разделы (${sections.length})</div>
-        <nav class="nav-list" id="section-nav">
-          ${sidebarItemsHtml}
-        </nav>
-        <a class="nav-outgoing-link" href="#outgoing-panel">
-          <span>Что ещё уйдёт наружу</span>
-          <span class="badge ${outgoingCount > 0 ? "badge-amber" : "badge-muted"}">${outgoingCount}</span>
-        </a>
-      </aside>
-
-      <main class="main-column">
-        <div class="tab-bar">
-          <div class="tabs" role="tablist">
-            <button type="button" class="tab-btn is-active" data-view-tab="diff" role="tab" aria-selected="true">Рендер с подсветкой нового</button>
-            <button type="button" class="tab-btn" data-view-tab="clean" role="tab" aria-selected="false">Чистый предпросмотр</button>
-          </div>
-          <div class="legend">
-            <span><i class="legend-dot legend-added"></i>новое / изменено</span>
-            <span><i class="legend-dot legend-removed"></i>удалено</span>
-          </div>
-        </div>
-
-        <div id="sections-container">
-          ${sectionsHtml}
-        </div>
-
-        ${renderOutgoingPanelHtml(model)}
-      </main>
+    <div class="controls-bar">
+      ${sectionTabsHtml}
+      <div class="view-tabs" role="tablist" aria-label="Режим просмотра">
+        <button type="button" class="tab-btn is-active" data-view-tab="diff" role="tab" aria-selected="true">Только изменения</button>
+        <button type="button" class="tab-btn" data-view-tab="clean" role="tab" aria-selected="false">Вся страница</button>
+      </div>
     </div>
+
+    <main class="main-column">
+      <div id="sections-container">
+        ${sectionsHtml}
+      </div>
+
+      ${renderOutgoingPanelHtml(model)}
+    </main>
   </div>
 
   ${actionBarHtml}
@@ -2777,6 +3203,17 @@ export function renderReviewHtml(
           return;
         }
 
+        var foldBtn = target.closest("[data-expand-folded]");
+        if (foldBtn) {
+          var group = foldBtn.closest(".diff-folded-group");
+          if (group) {
+            var content = group.querySelector(".diff-folded-content");
+            if (content) content.classList.remove("is-hidden");
+            foldBtn.remove();
+          }
+          return;
+        }
+
         var flagEl = target.closest("[data-jump-file]");
         if (flagEl) {
           var filePath = flagEl.getAttribute("data-jump-file");
@@ -2784,7 +3221,15 @@ export function renderReviewHtml(
           var secId = state.fileToSection && state.fileToSection[filePath];
           if (secId) selectSection(secId);
           var fileCard = document.querySelector('[data-file="' + CSS.escape(filePath) + '"]');
+          if (!fileCard && filePath === "changelog.jsonl") {
+            fileCard = document.getElementById("outgoing-panel");
+          }
           if (fileCard) {
+            var parentDetails = fileCard.closest("details");
+            while (parentDetails) {
+              parentDetails.setAttribute("open", "");
+              parentDetails = parentDetails.parentElement ? parentDetails.parentElement.closest("details") : null;
+            }
             if (fileCard.tagName === "DETAILS") fileCard.setAttribute("open", "");
             fileCard.scrollIntoView({ behavior: "smooth", block: "start" });
             fileCard.classList.remove("flash-highlight");
@@ -2805,34 +3250,25 @@ export function renderReviewHtml(
       function updateDlpUi(payload) {
         var dlpPassed = Boolean(payload.dlpPassed);
         state.dlpPassed = dlpPassed;
-        var cardDlp = document.getElementById("card-dlp");
-        var dlpValue = document.getElementById("dlp-value");
-        var dlpSub = document.getElementById("dlp-sub");
-        var cardVerdict = document.getElementById("card-verdict");
-        var verdictValue = document.getElementById("verdict-value");
+        var dlpStatus = document.getElementById("dlp-status");
+        var verdictStatus = document.getElementById("verdict-status");
         var dlpAlert = document.getElementById("dlp-alert");
         var dlpList = document.getElementById("dlp-findings-list");
         var publishBtn = document.getElementById("btn-publish");
         var actionStatus = document.getElementById("action-status");
 
         var findings = Array.isArray(payload.dlpFindings) ? payload.dlpFindings : [];
-        if (cardDlp) {
-          cardDlp.classList.toggle("status-green", dlpPassed);
-          cardDlp.classList.toggle("status-red", !dlpPassed);
+        if (dlpStatus) {
+          dlpStatus.classList.toggle("tone-ok", dlpPassed);
+          dlpStatus.classList.toggle("tone-danger", !dlpPassed);
+          dlpStatus.textContent = dlpPassed
+            ? "DLP: чисто (" + (typeof payload.dlpFilesScanned === "number" ? payload.dlpFilesScanned : "?") + " файлов)"
+            : "DLP: BLOCKED (" + findings.length + ")";
         }
-        if (dlpValue) {
-          dlpValue.textContent = dlpPassed ? "CLEAN" : "BLOCKED (" + findings.length + ")";
-        }
-        if (dlpSub && typeof payload.dlpFilesScanned === "number") {
-          var termsCount = typeof payload.denylistTermsCount === "number" ? payload.denylistTermsCount : "?";
-          dlpSub.textContent = payload.dlpFilesScanned + " файлов проверено · " + termsCount + " стоп-слов";
-        }
-        if (cardVerdict && verdictValue) {
-          if (!dlpPassed) {
-            cardVerdict.classList.remove("status-green", "status-amber");
-            cardVerdict.classList.add("status-red");
-            verdictValue.textContent = "BLOCKED";
-          }
+        if (verdictStatus && !dlpPassed) {
+          verdictStatus.classList.remove("tone-ok", "tone-warn");
+          verdictStatus.classList.add("tone-danger");
+          verdictStatus.textContent = "Аудит: BLOCKED";
         }
         if (dlpAlert && dlpList) {
           if (!dlpPassed && findings.length > 0) {
@@ -2842,7 +3278,7 @@ export function renderReviewHtml(
                 return (
                   "<li><code>" +
                   escapeText(f.file + ":" + f.line + ":" + f.column) +
-                  '</code> <span class="badge badge-red">' +
+                  '</code> <span class="flag-sev sev-high">' +
                   escapeText(f.rule) +
                   "</span> " +
                   escapeText(f.reason) +
@@ -2861,7 +3297,7 @@ export function renderReviewHtml(
           publishBtn.disabled = !dlpPassed;
         }
         if (actionStatus && !dlpPassed) {
-          actionStatus.textContent = "Публикация заблокирована: сработал DLP / .agentroll/denylist.txt.";
+          actionStatus.textContent = "Публикация заблокирована: сработал DLP / denylist.";
         }
         if (Array.isArray(payload.blockedFiles)) {
           for (var i = 0; i < payload.blockedFiles.length; i++) {
@@ -2946,7 +3382,7 @@ export function renderReviewHtml(
               var res = await postJson("/api/reject", { comment: comment });
               if (res.ok && res.data && res.data.ok) {
                 if (rejectDrawer) rejectDrawer.classList.add("is-hidden");
-                if (actionButtons) actionButtons.innerHTML = '<span class="badge badge-amber">ВОЗВРАЩЕНО АГЕНТУ</span>';
+                if (actionButtons) actionButtons.innerHTML = '<span class="status-item tone-warn">Возвращено агенту</span>';
                 if (actionStatus) {
                   actionStatus.textContent = "Замечание сохранено в .agentroll/last-review.json. Сервер остановлен, вкладку можно закрыть.";
                 }
@@ -2972,7 +3408,7 @@ export function renderReviewHtml(
               var res = await postJson("/api/publish", {});
               if (res.ok && res.data && res.data.ok) {
                 if (rejectDrawer) rejectDrawer.classList.add("is-hidden");
-                if (actionButtons) actionButtons.innerHTML = '<span class="badge badge-green">ОПУБЛИКОВАНО</span>';
+                if (actionButtons) actionButtons.innerHTML = '<span class="status-item tone-ok">Опубликовано</span>';
                 var extra = [];
                 if (res.data.outgoingComment && res.data.outgoingComment.ok) extra.push("комментарий отправлен");
                 if (res.data.outgoingMention && res.data.outgoingMention.ok) extra.push("mention отправлен");

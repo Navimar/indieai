@@ -11,10 +11,13 @@ import { DENYLIST_REL_PATH } from "./dlp.js";
 import { initNode } from "./init.js";
 import type { CliReaderRunner } from "./llm.js";
 import {
+  computeTokenSimilarity,
   diffMarkdownBlocks,
   getLastReviewPath,
+  pairModifiedMarkdownBlocks,
   parseMarkdownBlocks,
   renderMarkdownDocumentDiff,
+  renderWordLevelDiffHtml,
   runReview,
   type LastReviewRecord,
   type ReviewServerInfo,
@@ -244,9 +247,9 @@ describe("review.ts: Markdown block diff and --html snapshot", () => {
     expect(stdoutLines.join("\n")).toContain(outHtml);
 
     const html = await readFile(outHtml, "utf8");
-    expect(html).toContain("OFFLINE SNAPSHOT");
-    expect(html).toContain("Рендер с подсветкой нового");
-    expect(html).toContain("Чистый предпросмотр");
+    expect(html).toContain("offline snapshot");
+    expect(html).toContain("Только изменения");
+    expect(html).toContain("Вся страница");
     expect(html).toContain("Что ещё уйдёт наружу");
     expect(html).toContain("diff-added");
     expect(html).toContain("kb/projects/editor-desk/meta.json");
@@ -257,6 +260,9 @@ describe("review.ts: Markdown block diff and --html snapshot", () => {
     expect(html).toContain("https://friend.workers.dev");
     expect(html).toContain("Replied in projects/editor-desk");
     expect(html).toContain('data-jump-file="kb/projects/editor-desk/article.md"');
+    // 2 content sections (now.md + editor-desk) -> horizontal section tabs, no heavy sidebar
+    expect(html).toContain('class="section-tabs"');
+    expect(html).not.toContain('class="sidebar"');
 
     // Strict XSS verification: no unescaped script/event handlers/javascript: URLs
     expect(html).not.toContain("<script>alert(");
@@ -297,6 +303,161 @@ describe("review.ts: Markdown block diff and --html snapshot", () => {
     expect(html).not.toContain(fakeGithubPat);
     expect(html).not.toContain("UltraSecretPass987");
     expect(html).not.toContain(fakeCredUrl);
+  });
+
+  it("renders word-level inline <del>/<ins> diff for modified paragraphs/bullets/brief, folds unchanged context, and collapses low flags", async () => {
+    // 1. Word-level inline diff for modified paragraph (similarity >= 0.35) + XSS safety
+    const baseDoc = [
+      "# Heading",
+      "",
+      "Context paragraph one that stays unchanged.",
+      "",
+      "Context paragraph two that stays unchanged.",
+      "",
+      "Context paragraph three right before the edit.",
+      "",
+      "Agentroll review screen used neon yellow borders and noisy metric cards for every update.",
+      "",
+      "Context paragraph four right after the edit.",
+      "",
+      "Context paragraph five at the end.",
+      "",
+      "Context paragraph six at the very end.",
+    ].join("\n");
+
+    const currDoc = [
+      "# Heading",
+      "",
+      "Context paragraph one that stays unchanged.",
+      "",
+      "Context paragraph two that stays unchanged.",
+      "",
+      "Context paragraph three right before the edit.",
+      "",
+      "Agentroll review screen uses calm neutral borders and compact status strip for every update <script>alert('wd')</script>.",
+      "",
+      "Context paragraph four right after the edit.",
+      "",
+      "Context paragraph five at the end.",
+      "",
+      "Context paragraph six at the very end.",
+    ].join("\n");
+
+    expect(
+      computeTokenSimilarity(
+        "Agentroll review screen used neon yellow borders and noisy metric cards for every update.",
+        "Agentroll review screen uses calm neutral borders and compact status strip for every update.",
+      ),
+    ).toBeGreaterThanOrEqual(0.35);
+
+    const paired = pairModifiedMarkdownBlocks(
+      diffMarkdownBlocks(parseMarkdownBlocks(baseDoc), parseMarkdownBlocks(currDoc)),
+    );
+    expect(paired.filter((b) => b.status === "modified")).toHaveLength(1);
+    expect(paired.filter((b) => b.status === "added")).toHaveLength(0);
+    expect(paired.filter((b) => b.status === "removed")).toHaveLength(0);
+
+    const rendered = renderMarkdownDocumentDiff(baseDoc, currDoc);
+    expect(rendered.diffHtml).toContain("diff-modified");
+    expect(rendered.diffHtml).toContain('<del class="wd-del">');
+    expect(rendered.diffHtml).toContain('<ins class="wd-ins">');
+    expect(rendered.diffHtml).not.toContain("<script>alert(");
+    expect(rendered.diffHtml).toContain("&lt;script&gt;");
+
+    // Unchanged runs of 2+ blocks are folded; 1 neighbor before & after stays visible
+    expect(rendered.diffHtml).toContain("diff-folded-group");
+    expect(rendered.diffHtml).toContain("data-expand-folded");
+    expect(rendered.diffHtml).toContain("Показать 3 неизменённых блока");
+    expect(rendered.diffHtml).toContain("Показать 2 неизменённых блока");
+    expect(rendered.diffHtml).toContain("Context paragraph three right before the edit.");
+    expect(rendered.diffHtml).toContain("Context paragraph four right after the edit.");
+
+    // Direct word-level helper check
+    const inlineDiff = renderWordLevelDiffHtml("Shipped v1 yesterday.", "Shipped v2 today.");
+    expect(inlineDiff).toContain('<del class="wd-del">v1</del>');
+    expect(inlineDiff).toContain('<ins class="wd-ins">v2</ins>');
+
+    // 2. Full HTML snapshot: 1 KB section + changelog -> no section tabs, brief word-diff, low flags collapsed, unchanged L2 chapter folded
+    const dir = await makeTempDir();
+    await initDeployedGitNode(dir, "calmnode");
+
+    const entryDir = path.join(dir, "kb", "projects", "example");
+    await mkdir(path.join(entryDir, "full"), { recursive: true });
+    await writeFile(
+      path.join(entryDir, "full", "unchanged-ch.md"),
+      "# Unchanged Chapter\n\nThis L2 chapter never changes.\n",
+      "utf8",
+    );
+    await git(dir, ["add", "."]);
+    await git(dir, ["commit", "-m", "Add unchanged L2 chapter"]);
+    await deployNode({ dir, yes: true, runWrangler: async () => {} });
+
+    // Edit meta.json brief slightly and append changelog.jsonl (only 1 KB section changed)
+    const metaPath = path.join(entryDir, "meta.json");
+    const metaRaw = JSON.parse(await readFile(metaPath, "utf8")) as Record<string, unknown>;
+    metaRaw.brief = "Starter project entry demonstrating the calm L0/L1/L2 Agentroll format.";
+    await writeFile(metaPath, `${JSON.stringify(metaRaw, null, 2)}\n`, "utf8");
+
+    const changelogPath = path.join(dir, "changelog.jsonl");
+    const existingLog = await readFile(changelogPath, "utf8");
+    await writeFile(
+      changelogPath,
+      `${existingLog}${serializeChangelogEntry({
+        id: "chg_20261228_002",
+        timestamp: "2026-12-28T11:00:00Z",
+        slug: "projects/example",
+        change_type: "section_updated",
+        summary: "Clarified example brief.",
+      })}\n`,
+      "utf8",
+    );
+
+    const mockCliRunner: CliReaderRunner = async () => ({
+      exitCode: 0,
+      stderr: "",
+      stdout: JSON.stringify({
+        summary: ["Уточнили описание примера в meta.json."],
+        newEntities: { people: [], companies: [], projects: [], urls: [] },
+        flags: [
+          {
+            severity: "low",
+            file: "kb/projects/example/meta.json",
+            reason: "Мелкое стилистическое замечание 1.",
+          },
+          {
+            severity: "low",
+            file: "kb/projects/example/meta.json",
+            reason: "Мелкое стилистическое замечание 2.",
+          },
+        ],
+        verdict: "SAFE",
+      }),
+    });
+
+    const outHtml = path.join(dir, "calm-review.html");
+    const res = await runReview({
+      dir,
+      llm: true,
+      cli: "claude",
+      model: "sonnet",
+      htmlPath: outHtml,
+      cliRunner: mockCliRunner,
+      checkCliCommand: async () => true,
+    });
+
+    expect(res.decision).toBe("HTML_GENERATED");
+    const html = await readFile(outHtml, "utf8");
+    // Only 1 KB section (+ changelog) -> no section tabs and no sidebar
+    expect(html).not.toContain('class="section-tabs"');
+    expect(html).not.toContain('class="sidebar"');
+    // Low flags collapsed in <details>
+    expect(html).toContain('class="low-flags-details"');
+    expect(html).toContain("2 мелких замечания (low)");
+    // Word-level diff on meta.json brief
+    expect(html).toContain('<ins class="wd-ins">calm</ins>');
+    // Unchanged L2 chapters folded (initNode creates index.md + architecture.md + our unchanged-ch.md = 3)
+    expect(html).toContain('class="unchanged-chapters-fold"');
+    expect(html).toContain("3 неизменённые L2-главы");
   });
 });
 
@@ -374,7 +535,7 @@ describe("review.ts: live 127.0.0.1 HTTP server lifecycle & security", () => {
         expect(getValid.headers.get("x-frame-options")).toBe("DENY");
         expect(getValid.headers.get("cache-control")).toBe("no-store");
         const html = await getValid.text();
-        expect(html).toContain("LIVE REVIEW // 127.0.0.1");
+        expect(html).toContain("live · 127.0.0.1");
         expect(html).toContain('data-denylist-term="PrivateClientOmega"');
         checks.push("get-valid");
 

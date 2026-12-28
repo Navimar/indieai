@@ -596,4 +596,52 @@ describe("audit.ts: agentroll audit", () => {
     expect(plainRes.report.filesChanged).toContain("kb/now.md");
     expect(plainRes.report.filesChanged).toContain("agent.config.json");
   });
+
+  it("includes taste.md in <taste_profile> and instructs 0-tools auditor to write concisely in taste.md language", async () => {
+    const dir = await makeTempDir();
+    await initGitNode(dir, "tastenode");
+    await deployNode({ dir, yes: true, runWrangler: async () => {} });
+
+    await writeFile(
+      path.join(dir, "taste.md"),
+      "Пиши коротко и по делу на русском языке, как разработчик в телеге.\n",
+      "utf8",
+    );
+    await writeFile(
+      path.join(dir, "kb", "now.md"),
+      "# Now\n\nUpdated review UI with word-level inline diffs.\n",
+      "utf8",
+    );
+
+    const capturedRuns: CliReaderRunInput[] = [];
+    const res = await runAudit({
+      dir,
+      llm: true,
+      cli: "claude",
+      model: "sonnet",
+      checkCliCommand: async () => true,
+      cliRunner: async (input) => {
+        capturedRuns.push(input);
+        return {
+          exitCode: 0,
+          stderr: "",
+          stdout: JSON.stringify({
+            summary: ["Обновили now.md: добавили заметку про пословный diff в review UI."],
+            newEntities: { people: [], projects: [], companies: [], urls: [] },
+            flags: [],
+            verdict: "SAFE",
+          }),
+        };
+      },
+    });
+
+    expect(res.report.mode).toBe("llm");
+    expect(res.report.verdict).toBe("SAFE");
+    expect(capturedRuns).toHaveLength(1);
+    const fullPromptText = `${capturedRuns[0]?.args.join(" ") ?? ""}\n${capturedRuns[0]?.stdin ?? ""}`;
+    expect(fullPromptText).toContain("<taste_profile>");
+    expect(fullPromptText).toContain("на русском языке");
+    expect(fullPromptText).toContain("3-4 short bullets");
+    expect(fullPromptText).toContain("<=160 chars");
+  });
 });
