@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   getLastAuditPath,
   parseAndValidateAuditOutput,
+  prepareAuditDiffChunks,
   runAudit,
   type AuditReport,
 } from "./audit.js";
@@ -643,5 +644,308 @@ describe("audit.ts: agentroll audit", () => {
     expect(fullPromptText).toContain("на русском языке");
     expect(fullPromptText).toContain("3-4 short bullets");
     expect(fullPromptText).toContain("<=160 chars");
+  });
+
+  it("collapses large deleted files into a 1-line marker so added files stay intact without diffTruncated", async () => {
+    const dir = await makeTempDir();
+    await initGitNode(dir, "deletedcollapse");
+
+    // Seed a large file (> 20 KB) before deploy, then delete it and add a new note after deploy
+    const oldNoteDir = path.join(dir, "kb", "notes", "legacy-big");
+    await mkdir(oldNoteDir, { recursive: true });
+    await writeFile(
+      path.join(oldNoteDir, "meta.json"),
+      `${JSON.stringify(
+        {
+          slug: "notes/legacy-big",
+          type: "note",
+          title: "Legacy Big Note",
+          tags: ["archive"],
+          brief: "Large archived note to be removed.",
+          artifacts: [],
+          open_to: [],
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+    const bigOldLines = Array.from(
+      { length: 400 },
+      (_, idx) => `Legacy archived line ${idx + 1}: ${"x".repeat(60)}`,
+    );
+    await writeFile(
+      path.join(oldNoteDir, "article.md"),
+      `# Legacy Big Note\n\n${bigOldLines.join("\n")}\n`,
+      "utf8",
+    );
+    await git(dir, ["add", "."]);
+    await git(dir, ["commit", "-m", "Add large legacy note"]);
+    await deployNode({ dir, yes: true, runWrangler: async () => {} });
+
+    // Remove the large legacy note completely and add a fresh note
+    await rm(oldNoteDir, { recursive: true, force: true });
+    const newNoteDir = path.join(dir, "kb", "notes", "fresh-post");
+    await mkdir(newNoteDir, { recursive: true });
+    await writeFile(
+      path.join(newNoteDir, "meta.json"),
+      `${JSON.stringify(
+        {
+          slug: "notes/fresh-post",
+          type: "note",
+          title: "Fresh Post",
+          tags: ["notes"],
+          brief: "Short fresh post after cleanup.",
+          artifacts: [],
+          open_to: [],
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+    await writeFile(
+      path.join(newNoteDir, "article.md"),
+      "# Fresh Post\n\nBrand new publishable content that MUST reach the auditor.\n",
+      "utf8",
+    );
+
+    const capturedPrompts: string[] = [];
+    const res = await runAudit({
+      dir,
+      llm: true,
+      maxChunkChars: 4_000,
+      cli: "agy",
+      model: "gemini-4-neon-medium",
+      checkCliCommand: async () => true,
+      cliRunner: async (input) => {
+        capturedPrompts.push(`${input.args.join(" ")}\n${input.stdin ?? ""}`);
+        return {
+          exitCode: 0,
+          stderr: "",
+          stdout: JSON.stringify({
+            summary: ["Removed legacy-big note and added fresh-post."],
+            newEntities: { people: [], projects: [], companies: [], urls: [] },
+            flags: [],
+            verdict: "SAFE",
+          }),
+        };
+      },
+    });
+
+    expect(res.report.mode).toBe("llm");
+    expect(res.report.verdict).toBe("SAFE");
+    expect(res.report.diffTruncated).toBeUndefined();
+    expect(capturedPrompts).toHaveLength(1);
+    const prompt = capturedPrompts[0]!;
+    expect(prompt).toContain('<publish_diff truncated="false">');
+    expect(prompt).toContain("[DELETED FILE: kb/notes/legacy-big/article.md (-402 lines removed)]");
+    expect(prompt).not.toContain("Legacy archived line 200:");
+    expect(prompt).toContain("Brand new publishable content that MUST reach the auditor.");
+  });
+
+  it("chunks multi-file diffs exceeding maxChunkChars, audits every chunk, and deterministically merges results", async () => {
+    const dir = await makeTempDir();
+    await initGitNode(dir, "chunkaudit");
+    await deployNode({ dir, yes: true, runWrangler: async () => {} });
+
+    // Create 3 new notes so total diff > maxChunkChars (1200) while each individual file fits in a chunk
+    const notes = [
+      {
+        slug: "alpha-note",
+        title: "Alpha Note",
+        body: `Alpha body with Alice from Acme Corp at https://alpha.example.org. ${"a".repeat(500)}`,
+      },
+      {
+        slug: "beta-note",
+        title: "Beta Note",
+        body: `Beta body mentioning Bob and Project Borealis at https://beta.example.org. ${"b".repeat(500)}`,
+      },
+      {
+        slug: "gamma-note",
+        title: "Gamma Note",
+        body: `Gamma body referencing Carol and Acme Corp at https://gamma.example.org. ${"c".repeat(500)}`,
+      },
+    ];
+
+    for (const note of notes) {
+      const noteDir = path.join(dir, "kb", "notes", note.slug);
+      await mkdir(noteDir, { recursive: true });
+      await writeFile(
+        path.join(noteDir, "meta.json"),
+        `${JSON.stringify(
+          {
+            slug: `notes/${note.slug}`,
+            type: "note",
+            title: note.title,
+            tags: ["notes"],
+            brief: `Brief for ${note.title}.`,
+            artifacts: [],
+            open_to: [],
+          },
+          null,
+          2,
+        )}\n`,
+        "utf8",
+      );
+      await writeFile(
+        path.join(noteDir, "article.md"),
+        `# ${note.title}\n\n${note.body}\n`,
+        "utf8",
+      );
+    }
+
+    const capturedPrompts: string[] = [];
+    const res = await runAudit({
+      dir,
+      llm: true,
+      maxChunkChars: 1_200,
+      cli: "agy",
+      model: "gemini-4-neon-medium",
+      checkCliCommand: async () => true,
+      cliRunner: async (input) => {
+        const prompt = `${input.args.join(" ")}\n${input.stdin ?? ""}`;
+        capturedPrompts.push(prompt);
+
+        if (prompt.includes("Alpha body with Alice")) {
+          return {
+            exitCode: 0,
+            stderr: "",
+            stdout: JSON.stringify({
+              summary: [
+                "Added alpha-note with Alice and Acme Corp.",
+                "Shared note metadata update.",
+              ],
+              newEntities: {
+                people: ["Alice"],
+                projects: [],
+                companies: ["Acme Corp"],
+                urls: ["https://alpha.example.org"],
+              },
+              flags: [],
+              verdict: "SAFE",
+            }),
+          };
+        }
+
+        if (prompt.includes("Beta body mentioning Bob")) {
+          return {
+            exitCode: 0,
+            stderr: "",
+            stdout: JSON.stringify({
+              summary: [
+                "Added beta-note describing Project Borealis.",
+                "Shared note metadata update.",
+              ],
+              newEntities: {
+                people: ["Bob"],
+                projects: ["Project Borealis"],
+                companies: [],
+                urls: ["https://beta.example.org"],
+              },
+              flags: [
+                {
+                  severity: "medium",
+                  file: "kb/notes/beta-note/article.md",
+                  excerpt: "Project Borealis",
+                  reason: "Confirm Project Borealis is cleared for public mention.",
+                },
+              ],
+              verdict: "NEEDS_REVIEW",
+            }),
+          };
+        }
+
+        return {
+          exitCode: 0,
+          stderr: "",
+          stdout: JSON.stringify({
+            summary: ["Added gamma-note referencing Carol."],
+            newEntities: {
+              people: ["Carol", "alice"],
+              projects: [],
+              companies: ["acme corp"],
+              urls: ["https://gamma.example.org"],
+            },
+            flags: [
+              {
+                severity: "low",
+                file: "kb/notes/gamma-note/article.md",
+                reason: "Verify Carol's handle spelling.",
+              },
+            ],
+            verdict: "SAFE",
+          }),
+        };
+      },
+    });
+
+    expect(capturedPrompts.length).toBeGreaterThanOrEqual(3);
+    const combinedPrompts = capturedPrompts.join("\n---\n");
+    expect(combinedPrompts).toContain("Alpha body with Alice");
+    expect(combinedPrompts).toContain("Beta body mentioning Bob");
+    expect(combinedPrompts).toContain("Gamma body referencing Carol");
+    expect(capturedPrompts[0]).toContain("audit_chunk: 1/");
+
+    expect(res.report.mode).toBe("llm");
+    expect(res.report.diffTruncated).toBeUndefined();
+    expect(res.report.verdict).toBe("NEEDS_REVIEW");
+    expect(res.report.summary.length).toBeGreaterThanOrEqual(3);
+    expect(res.report.summary.length).toBeLessThanOrEqual(6);
+    // Deduplicated summary bullet ("Shared note metadata update.") appears once
+    expect(
+      res.report.summary.filter((b) => b === "Shared note metadata update."),
+    ).toHaveLength(1);
+    expect(res.report.newEntities.people).toEqual(["Alice", "Bob", "Carol"]);
+    expect(res.report.newEntities.projects).toEqual(["Project Borealis"]);
+    expect(res.report.newEntities.companies).toEqual(["Acme Corp"]);
+    expect(res.report.newEntities.urls).toEqual([
+      "https://alpha.example.org",
+      "https://beta.example.org",
+      "https://gamma.example.org",
+    ]);
+    expect(res.report.flags).toHaveLength(2);
+    expect(res.report.flags.map((f) => f.severity)).toEqual(["medium", "low"]);
+  });
+
+  it("compresses long removed-line runs in oversized modified files and only sets diffTruncated when a single file still exceeds limit", () => {
+    const removedLines = Array.from(
+      { length: 80 },
+      (_, idx) => `-old removed line ${idx + 1} ${"r".repeat(50)}`,
+    );
+    const modifiedDiff = [
+      "diff --git a/kb/now.md b/kb/now.md",
+      "index 1111111..2222222 100644",
+      "--- a/kb/now.md",
+      "+++ b/kb/now.md",
+      "@@ -1,81 +1,3 @@",
+      " # Now",
+      ...removedLines,
+      "+New concise paragraph that must remain intact.",
+      "+Second added line.",
+    ].join("\n");
+
+    const preparedModified = prepareAuditDiffChunks(modifiedDiff, 1_000);
+    expect(preparedModified.diffTruncated).toBe(false);
+    expect(preparedModified.chunks).toHaveLength(1);
+    expect(preparedModified.chunks[0]?.diffText).toContain("[... 80 removed lines omitted ...]");
+    expect(preparedModified.chunks[0]?.diffText).toContain(
+      "+New concise paragraph that must remain intact.",
+    );
+
+    const hugeAddedDiff = [
+      "diff --git a/kb/huge.md b/kb/huge.md",
+      "new file mode 100644",
+      "--- /dev/null",
+      "+++ b/kb/huge.md",
+      "@@ -0,0 +1,40 @@",
+      ...Array.from({ length: 40 }, (_, idx) => `+Added line ${idx + 1}: ${"z".repeat(60)}`),
+    ].join("\n");
+
+    const preparedHuge = prepareAuditDiffChunks(hugeAddedDiff, 500);
+    expect(preparedHuge.diffTruncated).toBe(true);
+    expect(preparedHuge.chunks).toHaveLength(1);
+    expect(preparedHuge.chunks[0]?.truncated).toBe(true);
+    expect(preparedHuge.chunks[0]?.diffText).toContain("[file diff truncated at 500 chars]");
   });
 });

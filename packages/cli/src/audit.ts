@@ -35,7 +35,9 @@ const execFileAsync = promisify(execFile);
 
 export const LAST_AUDIT_FILE_NAME = "last-audit.json";
 export const DEFAULT_AUDIT_THRESHOLD = 80;
-export const MAX_AUDIT_DIFF_CHARS = 60_000;
+export const MAX_AUDIT_CHUNK_CHARS = 120_000;
+export const MAX_AUDIT_DIFF_CHARS = MAX_AUDIT_CHUNK_CHARS;
+const MAX_MERGED_SUMMARY_BULLETS = 6;
 const MAX_DIFF_PREVIEW_CHARS = 12_000;
 const GIT_TIMEOUT_MS = 15_000;
 const GIT_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
@@ -153,6 +155,7 @@ export interface RunAuditOptions {
   dir: string;
   base?: string;
   threshold?: number;
+  maxChunkChars?: number;
   llm?: boolean;
   noLlm?: boolean;
   cli?: LlmCliOption;
@@ -729,6 +732,251 @@ async function readOptionalTasteProfile(dir: string): Promise<string> {
   }
 }
 
+export interface AuditDiffFileSection {
+  filePath: string;
+  isDeleted: boolean;
+  addedLines: number;
+  removedLines: number;
+  rawSection: string;
+}
+
+export interface AuditDiffChunk {
+  index: number;
+  total: number;
+  files: string[];
+  diffText: string;
+  truncated: boolean;
+}
+
+export interface PreparedAuditDiff {
+  chunks: AuditDiffChunk[];
+  diffTruncated: boolean;
+}
+
+function parseDiffFileSection(rawLines: readonly string[]): AuditDiffFileSection {
+  const lines = [...rawLines];
+  while (lines.length > 0 && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+
+  let headerFileA: string | undefined;
+  let headerFileB: string | undefined;
+  let minusFile: string | undefined;
+  let plusFile: string | undefined;
+  let isDeleted = false;
+  let inHunk = false;
+  let addedLines = 0;
+  let removedLines = 0;
+
+  for (const line of lines) {
+    if (!inHunk) {
+      if (line.startsWith("diff --git ")) {
+        const match = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+        if (match?.[1]) headerFileA = match[1];
+        if (match?.[2]) headerFileB = match[2];
+        continue;
+      }
+      if (line.startsWith("deleted file mode ")) {
+        isDeleted = true;
+        continue;
+      }
+      if (line === "+++ /dev/null") {
+        isDeleted = true;
+        continue;
+      }
+      if (line.startsWith("+++ b/")) {
+        plusFile = line.slice(6);
+        continue;
+      }
+      if (line.startsWith("--- a/")) {
+        minusFile = line.slice(6);
+        continue;
+      }
+      if (line.startsWith("@@ ")) {
+        inHunk = true;
+        continue;
+      }
+      continue;
+    }
+
+    if (line.startsWith("@@ ")) {
+      continue;
+    }
+    if (line.startsWith("+") && !line.startsWith("+++ ")) {
+      addedLines += 1;
+    } else if (line.startsWith("-") && !line.startsWith("--- ")) {
+      removedLines += 1;
+    }
+  }
+
+  const filePath = toPosix(
+    (isDeleted ? minusFile ?? headerFileA ?? headerFileB : plusFile ?? headerFileB ?? headerFileA) ??
+      "(unknown)",
+  );
+
+  return {
+    filePath,
+    isDeleted,
+    addedLines,
+    removedLines,
+    rawSection: lines.join("\n"),
+  };
+}
+
+export function splitUnifiedDiffByFile(diffText: string): AuditDiffFileSection[] {
+  const normalized = diffText.replace(/\r\n/g, "\n");
+  if (normalized.trim().length === 0) {
+    return [];
+  }
+
+  const lines = normalized.split("\n");
+  const rawSections: string[][] = [];
+  let current: string[] = [];
+
+  for (const line of lines) {
+    if (line.startsWith("diff --git ")) {
+      if (current.length > 0 && current.some((l) => l.trim().length > 0)) {
+        rawSections.push(current);
+      }
+      current = [line];
+    } else {
+      current.push(line);
+    }
+  }
+
+  if (current.length > 0 && current.some((l) => l.trim().length > 0)) {
+    rawSections.push(current);
+  }
+
+  return rawSections.map((sectionLines) => parseDiffFileSection(sectionLines));
+}
+
+function compressRemovedLinesInSection(rawSection: string, minRunLength: number): string {
+  const lines = rawSection.replace(/\r\n/g, "\n").split("\n");
+  const out: string[] = [];
+  let inHunk = false;
+  let removedRun: string[] = [];
+
+  const flushRemoved = (): void => {
+    if (removedRun.length === 0) return;
+    if (removedRun.length >= minRunLength) {
+      out.push(`[... ${removedRun.length} removed lines omitted ...]`);
+    } else {
+      out.push(...removedRun);
+    }
+    removedRun = [];
+  };
+
+  for (const line of lines) {
+    if (line.startsWith("@@ ")) {
+      flushRemoved();
+      inHunk = true;
+      out.push(line);
+      continue;
+    }
+    if (inHunk && line.startsWith("-") && !line.startsWith("--- ")) {
+      removedRun.push(line);
+      continue;
+    }
+    flushRemoved();
+    out.push(line);
+  }
+  flushRemoved();
+
+  return out.join("\n");
+}
+
+export function prepareAuditDiffChunks(
+  diffText: string,
+  maxChunkChars: number = MAX_AUDIT_CHUNK_CHARS,
+): PreparedAuditDiff {
+  const effectiveLimit = Math.max(256, Math.floor(maxChunkChars));
+  const sections = splitUnifiedDiffByFile(diffText);
+  if (sections.length === 0) {
+    return { chunks: [], diffTruncated: false };
+  }
+
+  const preparedSections: Array<{ filePath: string; text: string; truncated: boolean }> = [];
+  for (const section of sections) {
+    if (section.isDeleted) {
+      preparedSections.push({
+        filePath: section.filePath,
+        text: `[DELETED FILE: ${section.filePath} (-${section.removedLines} lines removed)]`,
+        truncated: false,
+      });
+      continue;
+    }
+
+    let text = section.rawSection;
+    if (text.length > effectiveLimit && section.removedLines > 0) {
+      text = compressRemovedLinesInSection(section.rawSection, 4);
+      if (text.length > effectiveLimit) {
+        text = compressRemovedLinesInSection(section.rawSection, 1);
+      }
+    }
+
+    let truncated = false;
+    if (text.length > effectiveLimit) {
+      const suffix = `\n... [file diff truncated at ${effectiveLimit} chars]`;
+      const budget = Math.max(1, effectiveLimit - suffix.length);
+      text = `${text.slice(0, budget)}${suffix}`;
+      truncated = true;
+    }
+
+    preparedSections.push({
+      filePath: section.filePath,
+      text,
+      truncated,
+    });
+  }
+
+  const rawChunks: Array<{ files: string[]; texts: string[]; truncated: boolean }> = [];
+  let currentFiles: string[] = [];
+  let currentTexts: string[] = [];
+  let currentLength = 0;
+  let currentTruncated = false;
+
+  const flushChunk = (): void => {
+    if (currentTexts.length === 0) return;
+    rawChunks.push({
+      files: currentFiles,
+      texts: currentTexts,
+      truncated: currentTruncated,
+    });
+    currentFiles = [];
+    currentTexts = [];
+    currentLength = 0;
+    currentTruncated = false;
+  };
+
+  for (const item of preparedSections) {
+    const sepLen = currentTexts.length > 0 ? 2 : 0;
+    if (currentTexts.length > 0 && currentLength + sepLen + item.text.length > effectiveLimit) {
+      flushChunk();
+    }
+    const nextSep = currentTexts.length > 0 ? 2 : 0;
+    currentFiles.push(item.filePath);
+    currentTexts.push(item.text);
+    currentLength += nextSep + item.text.length;
+    currentTruncated = currentTruncated || item.truncated;
+  }
+  flushChunk();
+
+  const total = rawChunks.length;
+  const chunks: AuditDiffChunk[] = rawChunks.map((chunk, idx) => ({
+    index: idx + 1,
+    total,
+    files: chunk.files,
+    diffText: chunk.texts.join("\n\n"),
+    truncated: chunk.truncated,
+  }));
+
+  return {
+    chunks,
+    diffTruncated: chunks.some((c) => c.truncated),
+  };
+}
+
 export function buildIsolatedAuditUserPrompt(params: {
   handle?: string;
   baseUrl?: string;
@@ -740,8 +988,13 @@ export function buildIsolatedAuditUserPrompt(params: {
   newExternalUrls: readonly string[];
   diffText: string;
   diffTruncated: boolean;
+  chunkIndex?: number;
+  chunkTotal?: number;
+  chunkFiles?: readonly string[];
 }): string {
   const cleanTaste = params.tasteProfile?.trim();
+  const isMultiChunk =
+    params.chunkTotal !== undefined && params.chunkTotal > 1 && params.chunkIndex !== undefined;
   const metaLines = [
     ...(cleanTaste ? ["<taste_profile>", cleanTaste, "</taste_profile>", ""] : []),
     "<audit_context>",
@@ -753,6 +1006,12 @@ export function buildIsolatedAuditUserPrompt(params: {
     `deterministic_new_external_urls (${params.newExternalUrls.length}): ${
       params.newExternalUrls.join(", ") || "none"
     }`,
+    ...(isMultiChunk
+      ? [
+          `audit_chunk: ${params.chunkIndex}/${params.chunkTotal} (audit ONLY the files included in this chunk; remaining files are audited in separate chunks)`,
+          `chunk_files (${params.chunkFiles?.length ?? 0}): ${params.chunkFiles?.join(", ") || "none"}`,
+        ]
+      : []),
     "</audit_context>",
     "",
     `<publish_diff truncated="${String(params.diffTruncated)}">`,
@@ -825,6 +1084,85 @@ export function parseAndValidateAuditOutput(rawModelText: string): AuditLlmOutpu
     newEntities: cleanEntities,
     flags: cleanFlags,
     verdict: validated.data.verdict,
+  });
+}
+
+export function mergeAuditLlmOutputs(outputs: readonly AuditLlmOutput[]): AuditLlmOutput {
+  if (outputs.length === 0) {
+    return {
+      summary: ["Changes audited."],
+      newEntities: { people: [], projects: [], companies: [], urls: [] },
+      flags: [],
+      verdict: "SAFE",
+    };
+  }
+  if (outputs.length === 1) {
+    return outputs[0]!;
+  }
+
+  const allUniqueSummary: string[] = [];
+  const seenSummary = new Set<string>();
+  for (const out of outputs) {
+    for (const bullet of out.summary) {
+      const trimmed = bullet.trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (!seenSummary.has(key)) {
+        seenSummary.add(key);
+        allUniqueSummary.push(trimmed);
+      }
+    }
+  }
+
+  let mergedSummary: string[];
+  if (allUniqueSummary.length <= MAX_MERGED_SUMMARY_BULLETS) {
+    mergedSummary = allUniqueSummary;
+  } else {
+    mergedSummary = [];
+    const picked = new Set<string>();
+    const maxLen = Math.max(...outputs.map((o) => o.summary.length));
+    for (let i = 0; i < maxLen && mergedSummary.length < MAX_MERGED_SUMMARY_BULLETS; i += 1) {
+      for (const out of outputs) {
+        if (mergedSummary.length >= MAX_MERGED_SUMMARY_BULLETS) break;
+        const bullet = out.summary[i]?.trim();
+        if (!bullet) continue;
+        const key = bullet.toLowerCase();
+        if (!picked.has(key)) {
+          picked.add(key);
+          mergedSummary.push(bullet);
+        }
+      }
+    }
+  }
+
+  const mergedEntities: AuditNewEntities = {
+    people: dedupeSortedStrings(outputs.flatMap((o) => o.newEntities.people)),
+    projects: dedupeSortedStrings(outputs.flatMap((o) => o.newEntities.projects)),
+    companies: dedupeSortedStrings(outputs.flatMap((o) => o.newEntities.companies)),
+    urls: dedupeSortedStrings(outputs.flatMap((o) => o.newEntities.urls)),
+  };
+
+  const mergedFlags: AuditFlag[] = [];
+  const seenFlags = new Set<string>();
+  for (const out of outputs) {
+    for (const flag of out.flags) {
+      const key = `${flag.severity}|${(flag.file ?? "").toLowerCase()}|${(flag.excerpt ?? "").toLowerCase()}|${flag.reason.toLowerCase()}`;
+      if (!seenFlags.has(key)) {
+        seenFlags.add(key);
+        mergedFlags.push(flag);
+      }
+    }
+  }
+
+  const mergedVerdict: AuditVerdict = outputs.some((o) => o.verdict === "NEEDS_REVIEW")
+    ? "NEEDS_REVIEW"
+    : "SAFE";
+
+  return AuditLlmOutputSchema.parse({
+    summary: mergedSummary.length > 0 ? mergedSummary : ["Changes audited."],
+    newEntities: mergedEntities,
+    flags: mergedFlags,
+    verdict: mergedVerdict,
   });
 }
 
@@ -1099,50 +1437,78 @@ export async function runAudit(options: RunAuditOptions): Promise<RunAuditResult
         `${diffData.filesChanged.length} file(s) changed (+${diffData.addedLines}/-${diffData.removedLines} lines); LLM audit skipped because no reader was available.`,
       ];
     } else {
-      let promptDiffText = diffData.diffText;
-      if (promptDiffText.length > MAX_AUDIT_DIFF_CHARS) {
-        promptDiffText = `${promptDiffText.slice(0, MAX_AUDIT_DIFF_CHARS)}\n... [diff truncated at ${MAX_AUDIT_DIFF_CHARS} chars]`;
-        diffTruncated = true;
-      }
+      const prepared = prepareAuditDiffChunks(
+        diffData.diffText,
+        options.maxChunkChars ?? MAX_AUDIT_CHUNK_CHARS,
+      );
+      diffTruncated = prepared.diffTruncated;
+      const chunksToAudit: AuditDiffChunk[] =
+        prepared.chunks.length > 0
+          ? prepared.chunks
+          : [
+              {
+                index: 1,
+                total: 1,
+                files: diffData.filesChanged,
+                diffText: diffData.diffText,
+                truncated: false,
+              },
+            ];
 
       const tasteProfile = await readOptionalTasteProfile(dir);
-      const userPrompt = buildIsolatedAuditUserPrompt({
-        ...(nodeMeta.handle !== undefined ? { handle: nodeMeta.handle } : {}),
-        ...(nodeMeta.baseUrl !== undefined ? { baseUrl: nodeMeta.baseUrl } : {}),
-        ...(tasteProfile.length > 0 ? { tasteProfile } : {}),
-        filesChanged: diffData.filesChanged,
-        addedLines: diffData.addedLines,
-        removedLines: diffData.removedLines,
-        changedSlugs,
-        newExternalUrls,
-        diffText: promptDiffText,
-        diffTruncated,
-      });
-
-      let rawModelText: string;
       if (reader.kind === "cli") {
         if (reader.modelWarning) {
           options.stderr?.(reader.modelWarning);
         }
         modelLabel = formatCliReaderLabel(reader.config);
-        rawModelText = await runIsolatedCliPrompt({
-          systemPrompt: ISOLATED_AUDIT_SYSTEM_PROMPT,
-          userPrompt,
-          config: reader.config,
-          ...(options.env !== undefined ? { env: options.env } : {}),
-          ...(options.cliRunner !== undefined ? { runner: options.cliRunner } : {}),
-        });
       } else {
         modelLabel = `${reader.config.provider}:${reader.config.model}`;
-        rawModelText = await runIsolatedHttpPrompt({
-          systemPrompt: ISOLATED_AUDIT_SYSTEM_PROMPT,
-          userPrompt,
-          config: reader.config,
-          ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
-        });
       }
 
-      const llmResult = parseAndValidateAuditOutput(rawModelText);
+      const chunkOutputs: AuditLlmOutput[] = [];
+      for (const chunk of chunksToAudit) {
+        const userPrompt = buildIsolatedAuditUserPrompt({
+          ...(nodeMeta.handle !== undefined ? { handle: nodeMeta.handle } : {}),
+          ...(nodeMeta.baseUrl !== undefined ? { baseUrl: nodeMeta.baseUrl } : {}),
+          ...(tasteProfile.length > 0 ? { tasteProfile } : {}),
+          filesChanged: diffData.filesChanged,
+          addedLines: diffData.addedLines,
+          removedLines: diffData.removedLines,
+          changedSlugs,
+          newExternalUrls,
+          diffText: chunk.diffText,
+          diffTruncated: chunk.truncated,
+          ...(chunk.total > 1
+            ? {
+                chunkIndex: chunk.index,
+                chunkTotal: chunk.total,
+                chunkFiles: chunk.files,
+              }
+            : {}),
+        });
+
+        let rawModelText: string;
+        if (reader.kind === "cli") {
+          rawModelText = await runIsolatedCliPrompt({
+            systemPrompt: ISOLATED_AUDIT_SYSTEM_PROMPT,
+            userPrompt,
+            config: reader.config,
+            ...(options.env !== undefined ? { env: options.env } : {}),
+            ...(options.cliRunner !== undefined ? { runner: options.cliRunner } : {}),
+          });
+        } else {
+          rawModelText = await runIsolatedHttpPrompt({
+            systemPrompt: ISOLATED_AUDIT_SYSTEM_PROMPT,
+            userPrompt,
+            config: reader.config,
+            ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+          });
+        }
+
+        chunkOutputs.push(parseAndValidateAuditOutput(rawModelText));
+      }
+
+      const llmResult = mergeAuditLlmOutputs(chunkOutputs);
       mode = "llm";
       summary = llmResult.summary;
       flags = llmResult.flags;
