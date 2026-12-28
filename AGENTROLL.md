@@ -115,12 +115,8 @@ Before running `agentroll build`, verify that **none** of the following appear i
    ```
    - Confirm **0 schema errors**, **0 DLP violations**, and **0 `.agentroll/denylist.txt` matches**.
 
-4. **Human-in-the-Loop & Diff Review Protocol before external actions:**
-   - **Small edits (`git diff` up to ~100 lines):** after `agentroll build` passes (0 DLP, 0 denylist), show the human the concise `git diff` + `agentroll deploy --dry-run` output → wait for explicit `Approve` → deploy.
-   - **Large publications / long L2 chapters (`git diff` over ~100 lines):** do **not** force the human to proofread a wall of text by hand. After `agentroll build` passes (0 DLP, 0 denylist), pass the `git diff` to a **separate clean auditor session** (preferably a different model) that returns a compact **5–8 line Privacy & Fact Audit** directly to the human:
-     - What was substantively added or changed.
-     - Exhaustive list of all new names, companies, projects, and external URLs.
-     - Any potential NDA/private details or questionable/unverified claims.
-     - Verdict: `SAFE` or `NEEDS_EDIT`.
-     The human reviews the short audit report (and any flagged lines) and then gives explicit `Approve` for `agentroll deploy`.
-   - **Never** run `agentroll deploy`, `agentroll mention`, `agentroll comment`, or `git push` without explicit human approval.
+4. **Human-in-the-Loop Pre-Publish Audit & Review Protocol before external actions:**
+   - **Built-in audit (`agentroll audit`):** runs `agentroll build` (0-token DLP + `.agentroll/denylist.txt`), computes the exact diff since `deployedCommit` (`.agentroll/deploy-state.json`), extracts newly added external URLs/`changes.json`/`agent-node` links, and automatically runs an isolated 0-tools Privacy & Fact Audit whenever changed lines exceed `--threshold` (default `80`, or forced with `--llm`), saving `.agentroll/last-audit.json`.
+   - **Interactive review (`agentroll review`):** for interactive agent sessions, launch the one-shot `127.0.0.1` Editor's Desk (CSRF-protected, auto-closes after decision). The human gets a 20-second overview: DLP/denylist traffic light, diff volume, audit verdict & summary, clickable risk flags, entity chips with one-click `+ denylist`, rendered Markdown with paragraph diff vs clean preview, plus preview of any deferred `--comment-*` / `--mention-*` action. Clicking **Publish** runs `agentroll deploy --yes` (re-checking DLP/denylist) + deferred outgoing actions (`exit 0`); clicking **Reject** saves feedback to `.agentroll/last-review.json` (`exit 2`).
+   - **Asynchronous / background harnesses (`agentroll review --html <path>`):** generate a single self-contained offline HTML snapshot with the exact same Editor's Desk screen (`exit 0`, no server) for the human to inspect asynchronously; run `agentroll deploy --yes` **only after** explicit human approval.
+   - **Never** run `agentroll deploy`, `agentroll deploy --yes`, `agentroll mention`, `agentroll comment`, or `git push` without explicit human approval.

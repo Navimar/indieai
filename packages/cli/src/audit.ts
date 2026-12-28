@@ -289,13 +289,31 @@ async function resolveGitCommit(dir: string, ref: string): Promise<string | null
   return sha.length > 0 ? sha : null;
 }
 
-async function readGitFileAtCommit(
+export async function readGitFileAtCommit(
   dir: string,
   commit: string,
   relPath: string,
 ): Promise<string | null> {
   const res = await runGit(dir, ["show", `${commit}:${toPosix(relPath)}`]);
   return res.ok ? res.stdout : null;
+}
+
+export async function listGitFilesAtCommit(
+  dir: string,
+  commit: string,
+  pathspec?: string,
+): Promise<string[]> {
+  const args = ["ls-tree", "-r", "--name-only", "-z", commit];
+  if (pathspec) {
+    args.push("--", toPosix(pathspec));
+  }
+  const res = await runGit(dir, args);
+  if (!res.ok) return [];
+  return res.stdout
+    .split("\0")
+    .map((p) => toPosix(p.trim()))
+    .filter((p) => p.length > 0)
+    .sort(cmpLex);
 }
 
 async function isFile(targetPath: string): Promise<boolean> {

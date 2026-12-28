@@ -25,6 +25,13 @@ import {
 } from "./llm.js";
 import { listLocalMentions, sendMention } from "./mentions.js";
 import { runRead } from "./read.js";
+import {
+  formatReviewOutcome,
+  runReview,
+  type PendingReviewComment,
+  type PendingReviewMention,
+  type RunReviewOptions,
+} from "./review.js";
 
 export interface CliIo {
   stdout: (message: string) => void;
@@ -37,6 +44,11 @@ export interface CliIo {
   confirmDeploy?: DeployOptions["confirm"];
   confirmMentions?: DeployOptions["confirmMentions"];
   runWrangler?: DeployOptions["runWrangler"];
+  deployImpl?: RunReviewOptions["deployImpl"];
+  postCommentImpl?: RunReviewOptions["postCommentImpl"];
+  sendMentionImpl?: RunReviewOptions["sendMentionImpl"];
+  openBrowser?: RunReviewOptions["openBrowser"];
+  onReviewReady?: RunReviewOptions["onServerReady"];
 }
 
 const HELP_TEXT = `agentroll — Personal Agent Site Kit CLI (protocol v${PROTOCOL_VERSION})
@@ -45,6 +57,7 @@ Usage:
   agentroll init [dir] [options]
   agentroll build [dir] [options]
   agentroll audit [dir] [options]
+  agentroll review [dir] [options]
   agentroll deploy [dir] [options]
   agentroll follow <url> [options]
   agentroll digest [dir] [options]
@@ -81,6 +94,29 @@ Commands:
     --effort <level>      Reasoning effort: low | medium | high (default: medium, env: AGENTROLL_LLM_EFFORT)
     --json                Output structured JSON report
     --out <path>          Optional path to save audit report (Markdown card or JSON)
+
+  review [dir]    Editor's Desk pre-publish review UI (one-shot 127.0.0.1 server or offline --html snapshot)
+    --dir <path>          Node root directory (default: current working directory)
+    --base <git-ref>      Base git ref (default: deployedCommit in deploy-state.json, fallback HEAD~1, or all files)
+    --threshold <lines>   Diff line threshold to auto-run 0-tools LLM audit (default: 80)
+    --llm                 Force isolated 0-tools LLM audit even for small diffs
+    --no-llm              Deterministic 0-token audit only (skip LLM)
+    --cli <mode>          Subscription 0-tools CLI: auto | agy | claude | codex (env: AGENTROLL_LLM_CLI)
+    --model <name>        Override model for HTTP LLM or CLI reader (env: AGENTROLL_LLM_MODEL)
+    --effort <level>      Reasoning effort: low | medium | high (default: medium, env: AGENTROLL_LLM_EFFORT)
+    --html <path>         Generate a self-contained offline HTML snapshot and exit 0 (no HTTP server)
+    --port <n>            Localhost port for live review server (default: 0 — random free port)
+    --no-open             Do not automatically open the review URL in the system browser
+    --timeout <sec>       Auto-close live review server after N seconds with exit 3 (default: 1800)
+    --json                Print final review decision (PUBLISHED / REJECTED / TIMEOUT) as JSON
+    --comment-node <url>  Deferred signed comment target node (sent ONLY after Publish)
+    --comment-slug <slug> Deferred signed comment slug
+    --comment-body "<t>"  Deferred signed comment text
+    --comment-reply-to <id> Optional parent comment ID for deferred comment
+    --mention-node <url>  Deferred signed mention target node (sent ONLY after Publish)
+    --mention-kind <k>    follow | mention | reply | hello (default: mention)
+    --mention-target <u>  Optional specific target URL on the remote node
+    --mention-note "<t>"  Optional short note for deferred mention
 
   deploy [dir]    Build (or verify fresh dist/), show DLP & diff summary, confirm, and run wrangler deploy
     --dir <path>          Node root directory (default: current working directory)
@@ -1002,6 +1038,208 @@ function parseAuditArgs(
   };
 }
 
+function parseReviewArgs(
+  args: readonly string[],
+  defaultCwd: string,
+): {
+  dir: string;
+  base?: string;
+  threshold?: number;
+  llm: boolean;
+  noLlm: boolean;
+  cli?: LlmCliOption;
+  model?: string;
+  effort?: LlmEffort;
+  htmlPath?: string;
+  port?: number;
+  noOpen: boolean;
+  timeoutSec?: number;
+  json: boolean;
+  pendingComment?: PendingReviewComment;
+  pendingMention?: PendingReviewMention;
+  help: boolean;
+} {
+  let dir: string | undefined;
+  let base: string | undefined;
+  let threshold: number | undefined;
+  let llm = false;
+  let noLlm = false;
+  let cli: LlmCliOption | undefined;
+  let model: string | undefined;
+  let effort: LlmEffort | undefined;
+  let htmlPath: string | undefined;
+  let port: number | undefined;
+  let noOpen = false;
+  let timeoutSec: number | undefined;
+  let json = false;
+  let commentNode: string | undefined;
+  let commentSlug: string | undefined;
+  let commentBody: string | undefined;
+  let commentReplyTo: string | undefined;
+  let mentionNode: string | undefined;
+  let mentionKind: MentionKind | undefined;
+  let mentionTarget: string | undefined;
+  let mentionNote: string | undefined;
+  let help = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (arg === "-h" || arg === "--help") {
+      help = true;
+    } else if (arg === "--llm") {
+      llm = true;
+    } else if (arg === "--no-llm") {
+      noLlm = true;
+    } else if (arg === "--no-open") {
+      noOpen = true;
+    } else if (arg === "--json") {
+      json = true;
+    } else if (arg === "--comment-body" || arg === "--mention-note") {
+      const value = args[i + 1];
+      if (value === undefined) {
+        throw new Error(`Missing value for option "${arg}"`);
+      }
+      i += 1;
+      if (arg === "--comment-body") commentBody = value;
+      else mentionNote = value;
+    } else if (
+      arg === "--dir" ||
+      arg === "--base" ||
+      arg === "--threshold" ||
+      arg === "--cli" ||
+      arg === "--model" ||
+      arg === "--effort" ||
+      arg === "--html" ||
+      arg === "--port" ||
+      arg === "--timeout" ||
+      arg === "--comment-node" ||
+      arg === "--comment-slug" ||
+      arg === "--comment-reply-to" ||
+      arg === "--mention-node" ||
+      arg === "--mention-kind" ||
+      arg === "--mention-target"
+    ) {
+      const value = args[i + 1];
+      if (!value || value.startsWith("-")) {
+        throw new Error(`Missing value for option "${arg}"`);
+      }
+      i += 1;
+      if (arg === "--dir") dir = value;
+      else if (arg === "--base") base = value;
+      else if (arg === "--threshold") threshold = parseNonNegativeInt(value, "--threshold");
+      else if (arg === "--html") htmlPath = value;
+      else if (arg === "--port") {
+        const parsedPort = parseNonNegativeInt(value, "--port");
+        if (parsedPort > 65535) {
+          throw new Error(`Value for "--port" must be between 0 and 65535, got ${value}`);
+        }
+        port = parsedPort;
+      } else if (arg === "--timeout") {
+        timeoutSec = parsePositiveInt(value, "--timeout");
+      } else if (arg === "--cli") {
+        const parsedCli = LlmCliOptionSchema.safeParse(value.trim().toLowerCase());
+        if (!parsedCli.success) {
+          throw new Error(
+            `Invalid value for "--cli": ${value} (expected: auto, agy, claude, or codex)`,
+          );
+        }
+        cli = parsedCli.data;
+      } else if (arg === "--model") {
+        model = value;
+      } else if (arg === "--effort") {
+        const parsedEffort = LlmEffortSchema.safeParse(value.trim().toLowerCase());
+        if (!parsedEffort.success) {
+          throw new Error(
+            `Invalid value for "--effort": ${value} (expected: low, medium, or high)`,
+          );
+        }
+        effort = parsedEffort.data;
+      } else if (arg === "--comment-node") {
+        commentNode = value;
+      } else if (arg === "--comment-slug") {
+        commentSlug = value;
+      } else if (arg === "--comment-reply-to") {
+        commentReplyTo = value;
+      } else if (arg === "--mention-node") {
+        mentionNode = value;
+      } else if (arg === "--mention-kind") {
+        const parsedKind = MentionKindSchema.safeParse(value.trim().toLowerCase());
+        if (!parsedKind.success) {
+          throw new Error(
+            `Invalid value for "--mention-kind": ${value} (expected: follow, mention, reply, or hello)`,
+          );
+        }
+        mentionKind = parsedKind.data;
+      } else if (arg === "--mention-target") {
+        mentionTarget = value;
+      }
+    } else if (arg.startsWith("-")) {
+      throw new Error(`Unknown option for "agentroll review": ${arg}`);
+    } else if (dir === undefined) {
+      dir = arg;
+    } else {
+      throw new Error(`Unexpected positional argument for "agentroll review": ${arg}`);
+    }
+  }
+
+  let pendingComment: PendingReviewComment | undefined;
+  const hasAnyComment =
+    commentNode !== undefined ||
+    commentSlug !== undefined ||
+    commentBody !== undefined ||
+    commentReplyTo !== undefined;
+  if (hasAnyComment) {
+    if (!commentNode || !commentSlug || !commentBody) {
+      throw new Error(
+        'Deferred comment requires "--comment-node <url>", "--comment-slug <slug>", and "--comment-body <text>"',
+      );
+    }
+    pendingComment = {
+      nodeUrl: commentNode,
+      slug: commentSlug,
+      body: commentBody,
+      ...(commentReplyTo !== undefined ? { replyTo: commentReplyTo } : {}),
+    };
+  }
+
+  let pendingMention: PendingReviewMention | undefined;
+  const hasAnyMention =
+    mentionNode !== undefined ||
+    mentionKind !== undefined ||
+    mentionTarget !== undefined ||
+    mentionNote !== undefined;
+  if (hasAnyMention) {
+    if (!mentionNode) {
+      throw new Error('Deferred mention requires "--mention-node <url>"');
+    }
+    pendingMention = {
+      nodeUrl: mentionNode,
+      ...(mentionKind !== undefined ? { kind: mentionKind } : {}),
+      ...(mentionTarget !== undefined ? { targetUrl: mentionTarget } : {}),
+      ...(mentionNote !== undefined ? { note: mentionNote } : {}),
+    };
+  }
+
+  return {
+    dir: path.resolve(defaultCwd, dir ?? "."),
+    ...(base !== undefined ? { base } : {}),
+    ...(threshold !== undefined ? { threshold } : {}),
+    llm,
+    noLlm,
+    ...(cli !== undefined ? { cli } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(effort !== undefined ? { effort } : {}),
+    ...(htmlPath !== undefined ? { htmlPath: path.resolve(defaultCwd, htmlPath) } : {}),
+    ...(port !== undefined ? { port } : {}),
+    noOpen,
+    ...(timeoutSec !== undefined ? { timeoutSec } : {}),
+    json,
+    ...(pendingComment !== undefined ? { pendingComment } : {}),
+    ...(pendingMention !== undefined ? { pendingMention } : {}),
+    help,
+  };
+}
+
 function parseDeployArgs(
   args: readonly string[],
   defaultCwd: string,
@@ -1444,6 +1682,75 @@ export async function runCli(
         io.stdout(result.formattedCard);
       }
       return result.report.dlpPassed ? 0 : 1;
+    }
+
+    if (command === "review") {
+      const parsed = parseReviewArgs(rest, cwd);
+      if (parsed.help) {
+        io.stdout(HELP_TEXT.trimEnd());
+        return 0;
+      }
+      const result = await runReview({
+        dir: parsed.dir,
+        ...(parsed.base !== undefined ? { base: parsed.base } : {}),
+        ...(parsed.threshold !== undefined ? { threshold: parsed.threshold } : {}),
+        llm: parsed.llm,
+        noLlm: parsed.noLlm,
+        ...(parsed.cli !== undefined ? { cli: parsed.cli } : {}),
+        ...(parsed.model !== undefined ? { model: parsed.model } : {}),
+        ...(parsed.effort !== undefined ? { effort: parsed.effort } : {}),
+        ...(parsed.htmlPath !== undefined ? { htmlPath: parsed.htmlPath } : {}),
+        ...(parsed.port !== undefined ? { port: parsed.port } : {}),
+        noOpen: parsed.noOpen,
+        ...(parsed.timeoutSec !== undefined ? { timeoutSec: parsed.timeoutSec } : {}),
+        json: parsed.json,
+        ...(parsed.pendingComment !== undefined ? { pendingComment: parsed.pendingComment } : {}),
+        ...(parsed.pendingMention !== undefined ? { pendingMention: parsed.pendingMention } : {}),
+        ...(io.env !== undefined ? { env: io.env } : {}),
+        ...(io.fetchImpl !== undefined ? { fetchImpl: io.fetchImpl } : {}),
+        ...(io.cliRunner !== undefined ? { cliRunner: io.cliRunner } : {}),
+        ...(io.checkCliCommand !== undefined ? { checkCliCommand: io.checkCliCommand } : {}),
+        ...(io.runWrangler !== undefined ? { runWrangler: io.runWrangler } : {}),
+        ...(io.deployImpl !== undefined ? { deployImpl: io.deployImpl } : {}),
+        ...(io.postCommentImpl !== undefined ? { postCommentImpl: io.postCommentImpl } : {}),
+        ...(io.sendMentionImpl !== undefined ? { sendMentionImpl: io.sendMentionImpl } : {}),
+        ...(io.openBrowser !== undefined ? { openBrowser: io.openBrowser } : {}),
+        ...(io.onReviewReady !== undefined ? { onServerReady: io.onReviewReady } : {}),
+        stdout: io.stdout,
+        stderr: io.stderr,
+      });
+
+      if (parsed.json) {
+        io.stdout(
+          JSON.stringify(
+            {
+              decision: result.decision,
+              exitCode: result.exitCode,
+              dir: result.dir,
+              reviewedAt: result.reviewedAt,
+              ...(result.htmlPath !== undefined ? { htmlPath: result.htmlPath } : {}),
+              ...(result.reviewStatePath !== undefined
+                ? { reviewStatePath: result.reviewStatePath }
+                : {}),
+              ...(result.comment !== undefined ? { comment: result.comment } : {}),
+              ...(result.deploy !== undefined ? { deploy: result.deploy } : {}),
+              ...(result.outgoingComment !== undefined
+                ? { outgoingComment: result.outgoingComment }
+                : {}),
+              ...(result.outgoingMention !== undefined
+                ? { outgoingMention: result.outgoingMention }
+                : {}),
+              dlpPassed: result.report.dlpPassed,
+              verdict: result.report.verdict,
+            },
+            null,
+            2,
+          ),
+        );
+      } else {
+        io.stdout(formatReviewOutcome(result));
+      }
+      return result.exitCode;
     }
 
     if (command === "deploy") {
