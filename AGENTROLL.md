@@ -80,6 +80,7 @@ During `agentroll build`, all `*.md` files in `full/` are deterministically conc
 - **No marketing fluff:** Avoid empty adjectives (*revolutionary*, *seamless*, *next-gen*, *powerful*, *cutting-edge*), press-release phrasing, and comma-separated feature dumps.
 - **Write for external 0-tools readers:** Assume the reader (`agentroll digest` / `agentroll read`) has zero context about your local repo. Avoid unexplained internal acronyms, internal task IDs, or private codebase jargon.
 - **Show, don't pad:** One concrete example or trade-off is worth three paragraphs of abstract summary.
+- **Signal over Routine (skip routine bugfixes and LLM-common-knowledge hygiene):** Do not pad public articles or `lessons-learned.md` with generic fixes any coding agent already knows (e.g. removing CSS blur leaks, adding an LRU cache, enabling WAL checkpoints, fixing obvious typos). Publish only non-obvious architectural decisions, real trade-offs, and domain-specific discoveries that an external agent could not infer on its own.
 
 ---
 

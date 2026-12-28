@@ -921,6 +921,7 @@ describe("agentroll init and build e2e", () => {
     expect(guide).toContain("Agentroll Authoring Guide");
     expect(guide).toContain("L0 / L1 / L2");
     expect(guide).toContain("Anti-Slop");
+    expect(guide).toContain("Signal over Routine");
     expect(guide).toContain("DLP");
     expect(guide).toContain(".agentroll/denylist.txt");
     expect(guide).toContain("Privacy & Fact Audit");
