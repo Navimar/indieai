@@ -16,6 +16,26 @@ import {
 
 export const DEFAULT_PASSPORT_TIMEOUT_MS = 10_000;
 export const DEFAULT_PASSPORT_MAX_BYTES = 256 * 1024;
+export const DEFAULT_GET_RETRIES = 2;
+export const DEFAULT_GET_RETRY_DELAYS_MS: readonly number[] = [1_000, 2_500];
+
+const RETRYABLE_HTTP_STATUSES = new Set([502, 503, 504]);
+const RETRYABLE_ERROR_CODES = new Set([
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ECONNREFUSED",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
+
+export interface FetchWithTimeoutOptions {
+  /** Number of retries for idempotent GET/HEAD requests (default: 2). */
+  retries?: number;
+  /** Delay schedule in ms between retries (default: [1000, 2500]). */
+  retryDelaysMs?: readonly number[];
+}
 
 export interface FollowOptions {
   dir: string;
@@ -132,18 +152,84 @@ export async function readResponseTextWithLimit(
   };
 }
 
+function getErrorCode(err: unknown): string | undefined {
+  if (typeof err !== "object" || err === null) return undefined;
+  const direct = (err as { code?: unknown }).code;
+  if (typeof direct === "string") return direct;
+  const cause = (err as { cause?: unknown }).cause;
+  if (typeof cause === "object" && cause !== null) {
+    const causeCode = (cause as { code?: unknown }).code;
+    if (typeof causeCode === "string") return causeCode;
+  }
+  return undefined;
+}
+
+function isRetryableNetworkError(err: unknown): boolean {
+  if (err instanceof TypeError) return true;
+  const code = getErrorCode(err);
+  if (code && RETRYABLE_ERROR_CODES.has(code)) return true;
+  if (err instanceof Error && /\b(ECONNRESET|ETIMEDOUT|ENOTFOUND)\b/.test(err.message)) {
+    return true;
+  }
+  return false;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export async function fetchWithTimeout(
   url: string,
   init: RequestInit,
   fetchImpl: typeof fetch,
   timeoutMs: number,
+  options: FetchWithTimeoutOptions = {},
 ): Promise<Response> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetchImpl(url, { ...init, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
+  const method = (init.method ?? "GET").toUpperCase();
+  const isIdempotent = method === "GET" || method === "HEAD";
+  const maxRetries = isIdempotent ? Math.max(0, options.retries ?? DEFAULT_GET_RETRIES) : 0;
+  const retryDelaysMs = options.retryDelaysMs ?? DEFAULT_GET_RETRY_DELAYS_MS;
+
+  for (let attempt = 0; ; attempt += 1) {
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+
+    try {
+      const response = await fetchImpl(url, { ...init, signal: controller.signal });
+      clearTimeout(timer);
+
+      if (RETRYABLE_HTTP_STATUSES.has(response.status) && attempt < maxRetries) {
+        await response.body?.cancel().catch(() => {});
+        const delayMs = retryDelaysMs[attempt] ?? retryDelaysMs[retryDelaysMs.length - 1] ?? 0;
+        if (delayMs > 0) {
+          await sleep(delayMs);
+        }
+        continue;
+      }
+
+      return response;
+    } catch (err) {
+      clearTimeout(timer);
+
+      const isTimeout = timedOut || controller.signal.aborted;
+      const wrappedError = isTimeout
+        ? new Error(`Request to ${url} timed out after ${timeoutMs}ms`, { cause: err })
+        : err;
+
+      if (attempt < maxRetries && (isTimeout || isRetryableNetworkError(err))) {
+        const delayMs = retryDelaysMs[attempt] ?? retryDelaysMs[retryDelaysMs.length - 1] ?? 0;
+        if (delayMs > 0) {
+          await sleep(delayMs);
+        }
+        continue;
+      }
+
+      throw wrappedError;
+    }
   }
 }
 

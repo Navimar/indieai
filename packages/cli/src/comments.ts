@@ -16,7 +16,7 @@ import { loadNodeKeys } from "./keys.js";
 import { resolveNodeEndpointUrl } from "./mentions.js";
 import { sanitizeText } from "./sanitizer.js";
 
-export const DEFAULT_COMMENTS_TIMEOUT_MS = 10_000;
+export const DEFAULT_COMMENTS_TIMEOUT_MS = 15_000;
 export const DEFAULT_COMMENTS_RESPONSE_MAX_BYTES = 512 * 1024;
 export const COMMENTS_STATE_FILE_NAME = "comments-state.json";
 

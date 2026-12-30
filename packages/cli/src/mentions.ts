@@ -30,7 +30,7 @@ import {
 import { loadNodeKeys } from "./keys.js";
 import { sanitizeText } from "./sanitizer.js";
 
-export const DEFAULT_MENTION_TIMEOUT_MS = 10_000;
+export const DEFAULT_MENTION_TIMEOUT_MS = 15_000;
 export const DEFAULT_MENTION_RESPONSE_MAX_BYTES = 512 * 1024;
 export const MAX_CLIENT_HASHCASH_DIFFICULTY = 24;
 export const DEFAULT_CLIENT_HASHCASH_MAX_ITERATIONS = 10_000_000;
